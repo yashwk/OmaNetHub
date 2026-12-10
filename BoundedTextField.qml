@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 
 // Single-line input that never instantiates Qt Quick Controls' native
 // TextField/TextInput. QQuickTextInput reads QMimeData::text() from the
@@ -24,12 +25,12 @@ FocusScope {
   property bool password: false
   property bool digitsOnly: false
   property int maxLength: 256
-  property color foreground: Color.foreground
-  property color accent: Color.accent
+  property color foreground: Commons.Color.foreground
+  property color accent: Commons.Color.accent
   property color selectionTint: Style.selectionFillFor(foreground, accent)
   property real horizontalPadding: Style.spacing.controlPaddingX
   property real verticalPadding: Style.spacing.inputPaddingY
-  property string scriptDir: (Quickshell.env("HOME") || "") + "/.config/omarchy/plugins/yashwanth.link"
+  property string scriptDir: Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "").replace(/\/+$/, "")
 
   // Emitted on Return/Enter. The owner decides what accepting means.
   signal accepted()
@@ -45,6 +46,7 @@ FocusScope {
   property int _anchor: 0
   property bool _internalEdit: false
   property bool _cursorVisible: true
+  property real _scrollX: 0
 
   readonly property bool _focused: activeFocus
   readonly property bool _hot: hoverArea.containsMouse || activeFocus
@@ -54,7 +56,6 @@ FocusScope {
   readonly property real topPadding: verticalPadding + _borderTop
   readonly property real bottomPadding: verticalPadding + _borderBottom
   readonly property real _contentWidth: Math.max(0, width - leftPadding - rightPadding)
-  readonly property real _scrollOffset: Math.max(0, cursorMetrics.advanceWidth - _contentWidth + 2)
 
   readonly property real _borderTop: _borderSpec && _borderSpec.widths ? _borderSpec.widths.top : 0
   readonly property real _borderRight: _borderSpec && _borderSpec.widths ? _borderSpec.widths.right : 0
@@ -72,6 +73,7 @@ FocusScope {
     if (!_internalEdit) {
       _cursor = text.length
       _anchor = _cursor
+      _ensureCursorVisible()
     }
   }
 
@@ -80,10 +82,62 @@ FocusScope {
     if (activeFocus) {
       _cursor = Math.min(_cursor, text.length)
       _anchor = Math.min(_anchor, text.length)
+      _ensureCursorVisible()
     }
   }
 
   onEnabledChanged: if (!enabled) focus = false
+  on_ContentWidthChanged: _ensureCursorVisible()
+
+  function _ensureCursorVisible() {
+    var cx = cursorMetrics.advanceWidth
+    var maxScroll = Math.max(0, fullMetrics.advanceWidth - _contentWidth + 2)
+    var next = _scrollX
+    if (cx - next > _contentWidth - 2) {
+      next = cx - _contentWidth + 2
+    } else if (cx < next) {
+      next = cx
+    }
+    _scrollX = Math.max(0, Math.min(maxScroll, next))
+  }
+
+  function _isWordChar(ch) {
+    return /[A-Za-z0-9_]/.test(ch)
+  }
+
+  function _wordLeft(pos) {
+    var i = Math.max(0, Math.min(text.length, pos))
+    while (i > 0 && !_isWordChar(text.charAt(i - 1))) i--
+    while (i > 0 && _isWordChar(text.charAt(i - 1))) i--
+    return i
+  }
+
+  function _wordRight(pos) {
+    var i = Math.max(0, Math.min(text.length, pos))
+    var len = text.length
+    while (i < len && _isWordChar(text.charAt(i))) i++
+    while (i < len && !_isWordChar(text.charAt(i))) i++
+    return i
+  }
+
+  function _indexAtX(localX) {
+    var targetX = localX - leftPadding + _scrollX
+    if (targetX <= 0 || _displayText.length === 0) return 0
+    var best = 0
+    var bestDist = targetX
+    for (var i = 1; i <= _displayText.length; i++) {
+      probeMetrics.text = _displayText.substring(0, i)
+      var w = probeMetrics.advanceWidth
+      var dist = Math.abs(w - targetX)
+      if (dist <= bestDist) {
+        bestDist = dist
+        best = i
+      } else {
+        break
+      }
+    }
+    return best
+  }
 
   // Drop control characters and anything the field must not accept. This
   // runs on keyboard text and on the already byte-capped paste result.
@@ -112,6 +166,7 @@ FocusScope {
     _cursor = Math.min(start + insert.length, next.length)
     _anchor = _cursor
     _cursorVisible = true
+    _ensureCursorVisible()
   }
 
   function _deleteSelection() {
@@ -124,25 +179,35 @@ FocusScope {
     _cursor = start
     _anchor = start
     _cursorVisible = true
+    _ensureCursorVisible()
     return true
   }
 
   function _moveCursor(position, extend) {
     var p = Math.max(0, Math.min(text.length, position))
     if (extend) {
-      if (_anchor === _cursor) _anchor = _cursor
       _cursor = p
     } else {
       _cursor = p
       _anchor = p
     }
     _cursorVisible = true
+    _ensureCursorVisible()
   }
 
   function _selectAll() {
     _anchor = 0
     _cursor = text.length
     _cursorVisible = true
+    _ensureCursorVisible()
+  }
+
+  function _copySelection() {
+    if (password || !_hasSelection) return false
+    var chunk = text.substring(_selStart, _selEnd)
+    if (chunk === "") return false
+    Quickshell.execDetached(["bash", "-c", "printf %s " + Util.shellQuote(chunk) + " | wl-copy"])
+    return true
   }
 
   // selection is "clipboard" or "primary" (middle-click selection).
@@ -173,6 +238,18 @@ FocusScope {
       return
     }
 
+    if (ctrl && event.key === Qt.Key_C) {
+      root._copySelection()
+      event.accepted = true
+      return
+    }
+
+    if (ctrl && event.key === Qt.Key_X) {
+      if (root._copySelection()) root._deleteSelection()
+      event.accepted = true
+      return
+    }
+
     if (ctrl && event.key === Qt.Key_U) {
       root._selectAll()
       root._replaceSelection("")
@@ -194,12 +271,14 @@ FocusScope {
 
     if (event.key === Qt.Key_Backspace) {
       if (!root._deleteSelection() && root._cursor > 0) {
+        var backStart = ctrl ? root._wordLeft(root._cursor) : root._cursor - 1
         root._internalEdit = true
-        root.text = root.text.substring(0, root._cursor - 1) + root.text.substring(root._cursor)
+        root.text = root.text.substring(0, backStart) + root.text.substring(root._cursor)
         root._internalEdit = false
-        root._cursor -= 1
-        root._anchor = root._cursor
+        root._cursor = backStart
+        root._anchor = backStart
         root._cursorVisible = true
+        root._ensureCursorVisible()
       }
       event.accepted = true
       return
@@ -207,25 +286,29 @@ FocusScope {
 
     if (event.key === Qt.Key_Delete) {
       if (!root._deleteSelection() && root._cursor < root.text.length) {
+        var delEnd = ctrl ? root._wordRight(root._cursor) : root._cursor + 1
         root._internalEdit = true
-        root.text = root.text.substring(0, root._cursor) + root.text.substring(root._cursor + 1)
+        root.text = root.text.substring(0, root._cursor) + root.text.substring(delEnd)
         root._internalEdit = false
         root._anchor = root._cursor
         root._cursorVisible = true
+        root._ensureCursorVisible()
       }
       event.accepted = true
       return
     }
 
     if (event.key === Qt.Key_Left) {
-      if (!shift && root._hasSelection) root._moveCursor(root._selStart, false)
+      if (ctrl) root._moveCursor(root._wordLeft(root._cursor), shift)
+      else if (!shift && root._hasSelection) root._moveCursor(root._selStart, false)
       else root._moveCursor(root._cursor - 1, shift)
       event.accepted = true
       return
     }
 
     if (event.key === Qt.Key_Right) {
-      if (!shift && root._hasSelection) root._moveCursor(root._selEnd, false)
+      if (ctrl) root._moveCursor(root._wordRight(root._cursor), shift)
+      else if (!shift && root._hasSelection) root._moveCursor(root._selEnd, false)
       else root._moveCursor(root._cursor + 1, shift)
       event.accepted = true
       return
@@ -266,14 +349,27 @@ FocusScope {
     hoverEnabled: true
     acceptedButtons: Qt.LeftButton | Qt.MiddleButton
     cursorShape: Qt.IBeamCursor
-    onClicked: function(mouse) {
+    onPressed: function(mouse) {
       if (!root.enabled) return
       root.forceActiveFocus()
-      if (mouse.button === Qt.MiddleButton) root._paste("primary")
-      else root._moveCursor(root.text.length, false)
+      if (mouse.button === Qt.LeftButton) {
+        var idx = root._indexAtX(mouse.x)
+        root._moveCursor(idx, !!(mouse.modifiers & Qt.ShiftModifier))
+      }
     }
-    onDoubleClicked: {
+    onPositionChanged: function(mouse) {
+      if (!root.enabled || !(mouse.buttons & Qt.LeftButton)) return
+      root._moveCursor(root._indexAtX(mouse.x), true)
+    }
+    onClicked: function(mouse) {
       if (!root.enabled) return
+      if (mouse.button === Qt.MiddleButton) {
+        root.forceActiveFocus()
+        root._paste("primary")
+      }
+    }
+    onDoubleClicked: function(mouse) {
+      if (!root.enabled || mouse.button !== Qt.LeftButton) return
       root.forceActiveFocus()
       root._selectAll()
     }
@@ -293,6 +389,16 @@ FocusScope {
   }
 
   // Prefix widths for the cursor and selection rectangles in display text.
+  TextMetrics {
+    id: fullMetrics
+    font: root.font
+    text: root._displayText
+  }
+  TextMetrics {
+    id: probeMetrics
+    font: root.font
+    text: ""
+  }
   TextMetrics {
     id: cursorMetrics
     font: root.font
@@ -318,7 +424,7 @@ FocusScope {
 
     Rectangle {
       visible: root._hasSelection
-      x: -root._scrollOffset + selStartMetrics.advanceWidth
+      x: -root._scrollX + selStartMetrics.advanceWidth
       width: Math.max(0, selEndMetrics.advanceWidth - selStartMetrics.advanceWidth)
       height: fontMetrics.height
       anchors.verticalCenter: parent.verticalCenter
@@ -327,7 +433,7 @@ FocusScope {
 
     Text {
       id: textItem
-      x: -root._scrollOffset
+      x: -root._scrollX
       anchors.verticalCenter: parent.verticalCenter
       visible: root.text.length > 0
       text: root._displayText
@@ -349,7 +455,7 @@ FocusScope {
 
     Rectangle {
       visible: root.activeFocus && root._cursorVisible && root.enabled
-      x: -root._scrollOffset + cursorMetrics.advanceWidth
+      x: -root._scrollX + cursorMetrics.advanceWidth
       width: 1
       height: fontMetrics.height
       anchors.verticalCenter: parent.verticalCenter

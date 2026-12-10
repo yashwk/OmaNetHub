@@ -1,0 +1,27 @@
+#!/bin/bash
+set -euo pipefail
+
+DEST_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/folio/plugins/taildrop"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SRC_DIR="$SCRIPT_DIR/folio-plugin"
+
+if [ ! -f "$SRC_DIR/manifest.json" ]; then
+  echo "Error: Source Folio plugin not found at $SRC_DIR" >&2
+  exit 1
+fi
+
+mkdir -p "$DEST_DIR/i18n"
+chmod 755 "${XDG_DATA_HOME:-$HOME/.local/share}/folio" \
+          "${XDG_DATA_HOME:-$HOME/.local/share}/folio/plugins" \
+          "$DEST_DIR" "$DEST_DIR/i18n"
+
+cp "$SRC_DIR/manifest.json" "$DEST_DIR/manifest.json"
+cp "$SRC_DIR/peers" "$DEST_DIR/peers"
+cp "$SRC_DIR/send" "$DEST_DIR/send"
+cp "$SRC_DIR/i18n/en.json" "$DEST_DIR/i18n/en.json"
+
+chmod 644 "$DEST_DIR/manifest.json" "$DEST_DIR/i18n/en.json"
+chmod 755 "$DEST_DIR/peers" "$DEST_DIR/send"
+
+echo "Taildrop Folio plugin installed to $DEST_DIR"
+echo "Press F5 in Folio (or reopen Folio) to activate it."

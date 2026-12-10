@@ -121,18 +121,28 @@ function parseStatus(text, root) {
   var wifiNetworks = []
   var savedProfiles = []
   var sawNetLine = false
+  var sawExitNode = false
+  var sawNetDiag = false
+  var sawNetBand = false
+  var sawNetDns = false
+  var sawData = false
+  var sawFw = false
+  var isLight = false
 
   var safeText = String(text || "").substring(0, 32768)
   var lines = safeText.split("\n").slice(0, 200)
   for (var i = 0; i < lines.length; i++) {
     var parts = lines[i].split("\t")
-    if (parts[0] === "ts" && parts.length >= 4) {
+    if (parts[0] === "mode" && parts[1] === "light") {
+      isLight = true
+    } else if (parts[0] === "ts" && parts.length >= 4) {
       tailscaleUp = parts[1] === "1"
       tailscalePeers = Math.max(0, Math.min(parseInt(parts[2], 10) || 0, 9999))
       selfHost = sanitizeText(parts[3] || "localhost")
       if (parts.length >= 5) selfIp = sanitizeText(parts[4])
       if (parts.length >= 6) selfOS = sanitizeText(parts[5])
     } else if (parts[0] === "exitnode" && parts.length >= 2) {
+      sawExitNode = true
       exitNodeHost = sanitizeText(parts[1] || "")
       if (parts.length >= 3) exitNodeIp = sanitizeText(parts[2] || "")
       if (parts.length >= 4) exitNodeId = sanitizeText(parts[3] || "")
@@ -191,20 +201,24 @@ function parseStatus(text, root) {
       if (parts.length >= 9) netIface = sanitizeText(parts[8])
       if (parts.length >= 10) netFreq = sanitizeText(parts[9])
     } else if (parts[0] === "netdiag" && parts.length >= 2) {
+      sawNetDiag = true
       netBitrate = sanitizeText(parts[1] || "")
       if (parts.length >= 3) routerPing = sanitizeText(parts[2] || "")
       if (parts.length >= 4) internetPing = sanitizeText(parts[3] || "")
       if (parts.length >= 5) signalDbm = sanitizeText(parts[4] || "")
     } else if (parts[0] === "netband" && parts.length >= 2) {
+      sawNetBand = true
       bandCurrent = sanitizeText(parts[1] || "")
       if (parts.length >= 3) bandSelected = sanitizeText(parts[2] || "")
       if (parts.length >= 4) bandAvailable = sanitizeText(parts[3] || "")
     } else if (parts[0] === "netdns" && parts.length >= 2) {
+      sawNetDns = true
       dnsCurrent = sanitizeText(parts[1] || "")
     } else if (parts[0] === "data" && parts.length >= 4) {
       // data <sessionRx> <sessionTx> <todayRx> <todayTx> <iface>
       // Session counters come from /sys/class/net (since boot, matches btop);
       // today is vnstat's daily total. Either pair may be blank.
+      sawData = true
       dataRx = sanitizeText(parts[1])
       dataTx = sanitizeText(parts[2])
       dataTodayRx = (parts.length >= 5) ? sanitizeText(parts[3]) : ""
@@ -212,6 +226,7 @@ function parseStatus(text, root) {
       dataIface = (parts.length >= 6) ? sanitizeText(parts[5]) : ""
       dataSource = dataTodayRx !== "" ? "both" : "session"
     } else if (parts[0] === "fw" && parts.length >= 3) {
+      sawFw = true
       fwActive = parts[1] === "1"
       fwRules = Math.max(0, Math.min(parseInt(parts[2], 10) || 0, 9999))
     } else if (parts[0] === "fwrule" && parts.length >= 4) {
@@ -239,10 +254,15 @@ function parseStatus(text, root) {
   root.selfHost = selfHost
   root.selfIp = selfIp
   root.selfOS = selfOS
-  root.exitNodeHost = exitNodeHost
-  root.exitNodeIp = exitNodeIp
-  root.exitNodeId = exitNodeId
-  root.peers = peers
+  if (isLight) {
+    return
+  }
+  if (sawExitNode) {
+    root.exitNodeHost = exitNodeHost
+    root.exitNodeIp = exitNodeIp
+    root.exitNodeId = exitNodeId
+    root.peers = peers
+  }
   // The panel derives `wifiNetworks` from the native Networking service and
   // uses these polled rows only for security type and as a fallback.
   root.polledNetworks = mergeWifiList(wifiNetworks, savedProfiles)
@@ -257,26 +277,41 @@ function parseStatus(text, root) {
     root.signalFallback = signal
     root.metered = metered
     root.gateway = gateway
+    root.polledIface = netIface
+    root.netFreq = netFreq
   }
-  root.netIface = netIface
-  root.netFreq = netFreq
-  root.netBitrate = netBitrate
-  root.routerPing = routerPing
-  root.internetPing = internetPing
-  root.signalDbm = signalDbm
-  root.bandCurrent = bandCurrent
-  root.bandSelected = bandSelected
-  root.bandAvailable = bandAvailable
-  root.dnsCurrent = dnsCurrent
-  root.dataRx = dataRx
-  root.dataTx = dataTx
-  root.dataTodayRx = dataTodayRx
-  root.dataTodayTx = dataTodayTx
-  root.dataIface = dataIface
-  root.dataSource = dataSource
-  root.fwActive = fwActive
-  root.fwRules = fwRules
-  root.fwRuleList = fwRuleList
+  if (sawNetDiag) {
+    root.netBitrate = netBitrate
+    root.routerPing = routerPing
+    root.internetPing = internetPing
+    root.signalDbm = signalDbm
+  } else {
+    root.netBitrate = ""
+    root.routerPing = ""
+    root.internetPing = ""
+    root.signalDbm = ""
+  }
+  if (sawNetBand) {
+    root.bandCurrent = bandCurrent
+    root.bandSelected = bandSelected
+    root.bandAvailable = bandAvailable
+  }
+  if (sawNetDns) {
+    root.dnsCurrent = dnsCurrent
+  }
+  if (sawData) {
+    root.dataRx = dataRx
+    root.dataTx = dataTx
+    root.dataTodayRx = dataTodayRx
+    root.dataTodayTx = dataTodayTx
+    root.dataIface = dataIface
+    root.dataSource = dataSource
+  }
+  if (sawFw) {
+    root.fwActive = fwActive
+    root.fwRules = fwRules
+    root.fwRuleList = fwRuleList
+  }
   root.statusFresh = true
   root.statusAt = Date.now()
 }

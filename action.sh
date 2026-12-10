@@ -25,6 +25,26 @@ fail() {
   omarchy notification send -u critical -g 󰌗 "Network Hub" "$(clean "$1")" 2>/dev/null
 }
 
+# Run a command with passwordless sudo first, falling back to pkexec so
+# Polkit-enabled desktops work without editing sudoers.
+run_priv() {
+  if command -v sudo >/dev/null 2>&1 && timeout 15 sudo -n "$@" >/dev/null 2>&1; then
+    return 0
+  fi
+  if command -v pkexec >/dev/null 2>&1 && timeout 30 pkexec "$@" >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
+run_tailscale_set() {
+  local target="$1"
+  if timeout 10 tailscale set --exit-node="$target" >/dev/null 2>&1; then
+    return 0
+  fi
+  run_priv tailscale set --exit-node="$target"
+}
+
 # Print the UUIDs of every saved Wi-Fi profile that belongs to an SSID.
 # 802-11-wireless.ssid is authoritative: when it is present and different
 # from the requested SSID the profile never matches, even if its display
@@ -56,15 +76,16 @@ case "$verb" in
     notify "$1"
     ;;
   ts-up)
-    tailscale up --accept-routes >/dev/null 2>&1 && notify "Tailscale connected" || fail "Tailscale failed to start"
+    (timeout 15 tailscale up >/dev/null 2>&1 || timeout 15 tailscale up --accept-routes >/dev/null 2>&1) \
+      && notify "Tailscale connected" || fail "Tailscale failed to start"
     ;;
   ts-down)
-    tailscale down >/dev/null 2>&1 && notify "Tailscale disconnected" || fail "Tailscale failed to stop"
+    timeout 10 tailscale down >/dev/null 2>&1 && notify "Tailscale disconnected" || fail "Tailscale failed to stop"
     ;;
   set-exit-node)
     target="$1"
     if [ -z "$target" ]; then
-      if timeout 10 tailscale set --exit-node="" >/dev/null 2>&1 || (command -v sudo >/dev/null 2>&1 && timeout 10 sudo -n tailscale set --exit-node="" >/dev/null 2>&1) || (command -v pkexec >/dev/null 2>&1 && timeout 10 pkexec tailscale set --exit-node="" >/dev/null 2>&1); then
+      if run_tailscale_set ""; then
         notify "Exit node disconnected"
       else
         fail "Failed to disconnect exit node"
@@ -72,7 +93,7 @@ case "$verb" in
         exit 1
       fi
     else
-      if timeout 10 tailscale set --exit-node="$target" >/dev/null 2>&1 || (command -v sudo >/dev/null 2>&1 && timeout 10 sudo -n tailscale set --exit-node="$target" >/dev/null 2>&1) || (command -v pkexec >/dev/null 2>&1 && timeout 10 pkexec tailscale set --exit-node="$target" >/dev/null 2>&1); then
+      if run_tailscale_set "$target"; then
         notify "Exit node set to $target"
       else
         fail "Failed to set exit node to $target"
@@ -82,7 +103,7 @@ case "$verb" in
     fi
     ;;
   clear-exit-node)
-    if timeout 10 tailscale set --exit-node="" >/dev/null 2>&1 || (command -v sudo >/dev/null 2>&1 && timeout 10 sudo -n tailscale set --exit-node="" >/dev/null 2>&1) || (command -v pkexec >/dev/null 2>&1 && timeout 10 pkexec tailscale set --exit-node="" >/dev/null 2>&1); then
+    if run_tailscale_set ""; then
       notify "Exit node disconnected"
     else
       fail "Failed to disconnect exit node"
@@ -270,10 +291,10 @@ case "$verb" in
     omarchy-launch-floating-terminal-with-presentation "sudo ufw status verbose" &
     ;;
   fw-enable)
-    sudo -n ufw enable >/dev/null 2>&1 && notify "Firewall enabled" || fail "Failed to enable firewall (sudo needed)"
+    run_priv ufw enable && notify "Firewall enabled" || fail "Failed to enable firewall"
     ;;
   fw-disable)
-    sudo -n ufw disable >/dev/null 2>&1 && notify "Firewall disabled" || fail "Failed to disable firewall (sudo needed)"
+    run_priv ufw disable && notify "Firewall disabled" || fail "Failed to disable firewall"
     ;;
   fw-open)
     port="$1"
@@ -288,7 +309,7 @@ case "$verb" in
     fi
     rule="$port"
     [ -n "$proto" ] && rule="$port/$proto"
-    sudo -n ufw allow "$rule" >/dev/null 2>&1 && notify "Port $rule opened" || fail "Port $rule not opened (sudo needed)"
+    run_priv ufw allow "$rule" && notify "Port $rule opened" || fail "Port $rule not opened"
     ;;
   fw-close)
     port="$1"
@@ -303,12 +324,12 @@ case "$verb" in
     fi
     rule="$port"
     [ -n "$proto" ] && rule="$port/$proto"
-    sudo -n ufw delete allow "$rule" >/dev/null 2>&1 && notify "Port $rule closed" || fail "Port $rule not closed (sudo needed)"
+    run_priv ufw delete allow "$rule" && notify "Port $rule closed" || fail "Port $rule not closed"
     ;;
-  install-nautilus)
-    "$(dirname "$0")/bin/install-nautilus-extension" && notify "Taildrop Nautilus extension installed" || fail "Failed to install Nautilus extension"
+  install-folio)
+    "$(dirname "$0")/bin/install-folio-plugin" && notify "Taildrop Folio plugin installed" || fail "Failed to install Folio plugin"
     ;;
-  uninstall-nautilus)
-    "$(dirname "$0")/bin/uninstall-nautilus-extension" && notify "Taildrop Nautilus extension removed" || fail "Failed to remove Nautilus extension"
+  uninstall-folio)
+    "$(dirname "$0")/bin/uninstall-folio-plugin" && notify "Taildrop Folio plugin removed" || fail "Failed to remove Folio plugin"
     ;;
 esac

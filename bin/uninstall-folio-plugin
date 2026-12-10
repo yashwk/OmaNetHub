@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+
+DEST_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/folio/plugins/taildrop"
+
+if [ -d "$DEST_DIR" ]; then
+  rm -rf "$DEST_DIR"
+  echo "Taildrop Folio plugin removed from $DEST_DIR"
+  echo "Press F5 in Folio (or reopen Folio) to apply changes."
+else
+  echo "Taildrop Folio plugin is not installed at $DEST_DIR"
+fi

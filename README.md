@@ -61,11 +61,11 @@ Combines Wi-Fi controls, DNS/band management, signal & latency diagnostics, Tail
 - Paste is explicit and byte-bounded: `bin/clipboard-paste` streams `wl-paste` through `head -c` under `timeout`, so at most 4 KiB and 2 seconds reach the shell
 - Ctrl+V, Shift+Insert, Ctrl+Shift+V and middle-click (primary selection) all use the same bounded path; keyboard entry, password masking and the port workflow are unchanged
 
-### Nautilus Integration (Optional)
-- **Send via Taildrop** context menu for GNOME Files (Nautilus). Right-click any file(s) → Send via Taildrop → choose online peer.
+### Folio (Files) Integration (Optional)
+- **Send via Taildrop** right-click Share submenu for Folio (Omarchy's default file manager). Right-click any file(s) → Share → Send via Taildrop → choose any online peer (including Android/iOS mobile devices).
 - Explicit installation & removal scripts provided in `bin/`:
-  - **Install**: `~/.config/omarchy/plugins/yashwanth.link/bin/install-nautilus-extension`
-  - **Uninstall**: `~/.config/omarchy/plugins/yashwanth.link/bin/uninstall-nautilus-extension`
+  - **Install**: `~/.config/omarchy/plugins/yashwanth.link/bin/install-folio-plugin`
+  - **Uninstall**: `~/.config/omarchy/plugins/yashwanth.link/bin/uninstall-folio-plugin`
 
 ## Installation
 
@@ -112,18 +112,17 @@ The widget shows signal/network state (`󰤨` / `󰤥` / `󰤟` / `󰈀` for wir
 
 Behind the scenes, sends use `tailscale file cp` via `bin/taildrop-direct-send` and `bin/taildrop-menu-send` (with `omarchy-file-select` / `omarchy-menu-select` helpers).
 
-### Nautilus Context Menu
-To install or remove the "Send via Taildrop" right-click extension in Nautilus:
+### Folio Context Menu
+To install or remove the "Send via Taildrop" Share submenu plugin in Folio (Omarchy's default Files app):
 
 - Install:
   ```bash
-  ~/.config/omarchy/plugins/yashwanth.link/bin/install-nautilus-extension
-  nautilus -q
+  ~/.config/omarchy/plugins/yashwanth.link/bin/install-folio-plugin
   ```
+  Then press `F5` in Folio (or reopen Folio) to activate it.
 - Remove:
   ```bash
-  ~/.config/omarchy/plugins/yashwanth.link/bin/uninstall-nautilus-extension
-  nautilus -q
+  ~/.config/omarchy/plugins/yashwanth.link/bin/uninstall-folio-plugin
   ```
 
 ## Requirements
@@ -136,7 +135,7 @@ To install or remove the "Send via Taildrop" right-click extension in Nautilus:
 - `vnstat` (optional; adds the "today" data usage total and daily cap alerts, session totals come from `/sys/class/net` either way)
 - `ufw` (optional, Firewall tab)
 - `xdg-open` (admin console link)
-- GNOME Files + `nautilus-python` (optional, for context menu)
+- Folio (optional, for the Share → Send via Taildrop plugin)
 
 All dependencies are soft — tabs degrade gracefully when tools are missing.
 

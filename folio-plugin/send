@@ -1,0 +1,14 @@
+#!/bin/sh
+# Sends selected files to the chosen Taildrop peer.
+target="${FOLIO_TARGET:-}"
+name="${FOLIO_TARGET_NAME:-$target}"
+if [ -z "$target" ] || [ $# -eq 0 ]; then
+  printf '{"error": "No target or files selected."}\n'
+  exit 1
+fi
+if ! why=$(tailscale file cp --update-interval=0 -- "$@" "$target:" 2>&1 >/dev/null); then
+  jq -cn --arg name "$name" --arg why "$why" \
+    '{error: ["Couldn'\''t send to %1: %2", $name, $why]}'
+  exit 1
+fi
+jq -cn --arg name "$name" '{notice: ["Sent to %1.", $name]}'

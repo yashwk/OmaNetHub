@@ -1,0 +1,16 @@
+#!/bin/sh
+# Lists online tailnet peers (including mobile devices) as Taildrop targets.
+status=$(tailscale status --json 2>/dev/null) || { printf '{"items":[]}\n'; exit 0; }
+printf '%s\n' "$status" | jq -c '
+  if .BackendState != "Running" or (.Self.Online // false) != true then
+    {items: []}
+  else
+    [(.Peer // {})[]
+     | ((.DNSName // "") | rtrimstr(".")) as $dns
+     | (.TailscaleIPs[0] // "") as $ip
+     | (if $dns != "" then $dns elif (.HostName // "") != "" then .HostName else $ip end) as $target
+     | select(.Online == true and (.Expired // false) != true and (.ShareeNode // false) != true
+              and (.HostName // "") != "" and $target != "")
+     | {id: $target, name: .HostName, icon: "peer", subtitle: (.OS // "Peer")}]
+    | {items: sort_by(.name | ascii_downcase)}
+  end' 2>/dev/null || printf '{"items":[]}\n'

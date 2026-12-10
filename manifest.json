@@ -16,6 +16,7 @@
     "displayName": "OmaNetHub",
     "description": "Tailnet (Tailscale), network context and firewall in one panel",
     "category": "Network",
-    "allowMultiple": false
+    "allowMultiple": false,
+    "defaultSection": "right"
   }
 }

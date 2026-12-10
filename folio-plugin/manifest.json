@@ -1,0 +1,16 @@
+{
+  "folio": 1,
+  "requires": ["tailscale", "jq"],
+  "poll": { "command": ["./peers"], "every": 15 },
+  "actions": [
+    {
+      "id": "taildrop",
+      "label": "Send via Taildrop",
+      "menu": "share",
+      "to": "items",
+      "files": true,
+      "command": ["./send"],
+      "busy": "Sending to %1…"
+    }
+  ]
+}
