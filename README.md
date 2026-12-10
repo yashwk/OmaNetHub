@@ -51,15 +51,21 @@ Combines Wi-Fi controls, DNS/band management, signal & latency diagnostics, Tail
 - Admin console shortcut (`https://login.tailscale.com/admin/machines`)
 
 ### Firewall (UFW)
-- UFW status card: active/inactive, rule count, enable/disable toggle 
+- UFW status card: active/inactive, rule count, enable/disable toggle
 - Allowed incoming rules list (parsed from `/etc/ufw/user.rules`) with per-rule close action
 - Open a port: port number + TCP/UDP chip, with quick presets (22, 80, 3000, 5173, 8080)
+- Uses passwordless `sudo -n` when configured, falling back to `pkexec` (Omarchy Polkit)
 - View verbose status in floating terminal
+
+### Performance & Localization
+- Lazy-loaded tabs, dialogs, and inline password fields plus a virtualized Wi-Fi `ListView` for instant panel opens
+- Parallel status probes in `status.sh` when open and a minimal `--light` check while closed
+- Live translation support via `Commons.Translations` (`i18n/en.json`)
 
 ### Input safety
 - The Wi-Fi password and firewall port fields are custom QML inputs; they do not instantiate Qt's native text input, which reads clipboard text automatically when the clipboard changes
 - Paste is explicit and byte-bounded: `bin/clipboard-paste` streams `wl-paste` through `head -c` under `timeout`, so at most 4 KiB and 2 seconds reach the shell
-- Ctrl+V, Shift+Insert, Ctrl+Shift+V and middle-click (primary selection) all use the same bounded path; keyboard entry, password masking and the port workflow are unchanged
+- `Ctrl+V`, `Shift+Insert`, `Ctrl+Shift+V`, and middle-click (primary selection) all use the same bounded path; supports click/drag selection, `Ctrl+Left`/`Right`, `Ctrl+Backspace`/`Delete`, and `Ctrl+C`/`Ctrl+X` on non-password fields
 
 ### Folio (Files) Integration (Optional)
 - **Send via Taildrop** right-click Share submenu for Folio (Omarchy's default file manager). Right-click any file(s) → Share → Send via Taildrop → choose any online peer (including Android/iOS mobile devices).
@@ -75,11 +81,10 @@ omarchy plugin add https://github.com/yashwk/OmaNetHub.git
 
 The plugin is installed to `~/.config/omarchy/plugins/yashwanth.link/` as a git checkout.
 
-Then enable and place it:
+Then enable it (defaults to the `right` bar section via `manifest.json`):
 
 ```bash
 omarchy plugin enable yashwanth.link
-omarchy bar move yashwanth.link --section right
 # or enable via Omarchy menu → Setup → Plugins
 ```
 
@@ -97,13 +102,18 @@ omarchy plugin update
    ```bash
    git clone https://github.com/yashwk/OmaNetHub.git ~/.config/omarchy/plugins/yashwanth.link
    ```
-2. `omarchy-shell shell rescanPlugins`
-3. `omarchy plugin enable yashwanth.link`
+2. `omarchy plugin enable yashwanth.link`
+3. `omarchy restart shell`
 
 ## Usage
 
-### Bar icon
+### Bar icon & keyboard navigation
 The widget shows signal/network state (`󰤨` / `󰤥` / `󰤟` / `󰈀` for wired, `󰤮` when offline) in the bar. Click to open the three-tab panel (Network / Tailnet / Firewall). The tab bar shows badges: signal %, peer count, or UFW rule count.
+
+- `1` / `2` / `3` or `Left` / `Right`: switch between Network, Tailnet, and Firewall tabs
+- `r`: refresh status immediately
+- `Tab` / `Shift+Tab`: switch to neighboring bar panels
+- `Esc`: clear an active drop selection or close the panel
 
 ### Drag & Drop (Taildrop)
 - Drag file(s) over the **bar icon** — the panel auto-opens to Tailnet with a drop target.
@@ -141,12 +151,19 @@ All dependencies are soft — tabs degrade gracefully when tools are missing.
 
 ## Configuration
 
-No extra config required. The widget persists as `yashwanth.link` in `~/.config/omarchy/shell.json` under `bar.layout.right` once enabled.
+No extra config required. The widget defaults to `right` (`barWidget.defaultSection`) and persists as `yashwanth.link` in `~/.config/omarchy/shell.json` once enabled.
 
 To customize position:
 
 ```bash
 omarchy bar move yashwanth.link --section center
+```
+
+## Tests
+
+```bash
+node --test test/model.test.js
+omarchy plugin validate .
 ```
 ## License
 
