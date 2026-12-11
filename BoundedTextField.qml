@@ -23,6 +23,7 @@ FocusScope {
   property string text: ""
   property string placeholderText: ""
   property bool password: false
+  property bool revealed: false
   property bool digitsOnly: false
   property int maxLength: 256
   property color foreground: Commons.Color.foreground
@@ -37,7 +38,7 @@ FocusScope {
 
   property font font: Qt.font({ family: Style.font.family, pixelSize: Style.font.body })
 
-  readonly property string _displayText: password ? "•".repeat(text.length) : text
+  readonly property string _displayText: (password && !revealed) ? "•".repeat(text.length) : text
   readonly property int _selStart: Math.min(_anchor, _cursor)
   readonly property int _selEnd: Math.max(_anchor, _cursor)
   readonly property bool _hasSelection: _anchor !== _cursor
@@ -203,7 +204,7 @@ FocusScope {
   }
 
   function _copySelection() {
-    if (password || !_hasSelection) return false
+    if ((password && !revealed) || !_hasSelection) return false
     var chunk = text.substring(_selStart, _selEnd)
     if (chunk === "") return false
     Quickshell.execDetached(["bash", "-c", "printf %s " + Util.shellQuote(chunk) + " | wl-copy"])

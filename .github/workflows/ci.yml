@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run unit tests
+        run: node --test test/*.test.js
+      - name: Check shell syntax
+        run: bash -n status.sh action.sh bin/* folio-plugin/peers folio-plugin/send
+      - name: Validate JSON catalogs and manifests
+        run: |
+          jq -e '.schemaVersion == 1 and .id != ""' manifest.json >/dev/null
+          jq -e '.folio == 1' folio-plugin/manifest.json >/dev/null
+          for f in i18n/*.json folio-plugin/i18n/*.json; do
+            jq -e . "$f" >/dev/null
+          done

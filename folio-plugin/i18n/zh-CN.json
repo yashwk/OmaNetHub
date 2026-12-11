@@ -1,0 +1,7 @@
+{
+  "Send via Taildrop": "通过 Taildrop 发送",
+  "Sending to %1…": "正在发送到 %1…",
+  "Sent to %1.": "已发送到 %1。",
+  "Couldn't send to %1: %2": "无法发送到 %1: %2",
+  "No target or files selected.": "未选择目标设备或文件。"
+}

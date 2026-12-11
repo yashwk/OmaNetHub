@@ -1,3 +1,5 @@
+var captivePortalUrl = "http://ping.omacom.io/nm-check.txt"
+
 function sanitizeText(str) {
   if (str === null || str === undefined) return ""
   return String(str)
@@ -17,6 +19,12 @@ function sanitizeSsid(str) {
     .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF]/g, "") // Strip zero-width & bidi format characters
     .trim()
     .substring(0, 128)                            // Bound field length for layout safety
+}
+
+function isMullvadHost(name) {
+  var value = String(name || "").toLowerCase()
+  var suffix = ".mullvad.ts.net"
+  return value.length > suffix.length && value.indexOf(suffix) === value.length - suffix.length
 }
 
 // Builds the single Wi-Fi list shown in the panel: saved profiles first
@@ -54,7 +62,6 @@ function mergeWifiList(scanned, saved) {
     })
   }
 
-  // Active connection first, then saved entries by signal, then the rest.
   for (var k = 0; k < scanned.length; k++) {
     var n = scanned[k]
     if (savedNames[n.ssid]) continue
@@ -86,7 +93,11 @@ function parseStatus(text, root) {
   var selfHost = "localhost"
   var selfIp = ""
   var selfOS = "linux"
+  var tsBackendState = "Unknown"
+  var tsAuthUrl = ""
+  var tsAccounts = []
   var peers = []
+  var mullvadNodes = []
   var ssid = ""
   var netType = ""
   var netIp = ""
@@ -104,14 +115,21 @@ function parseStatus(text, root) {
   var bandSelected = ""
   var bandAvailable = ""
   var dnsCurrent = ""
+  var dnsRegion = "global"
+  var dnsServers = ""
   var dataRx = ""
   var dataTx = ""
   var dataTodayRx = ""
   var dataTodayTx = ""
   var dataIface = ""
   var dataSource = ""
+  var rawRxBytes = -1
+  var rawTxBytes = -1
+  var rawIface = ""
+  var dataCapBytes = 0
   var fwActive = false
   var fwRules = 0
+  var fwDefaultPolicy = ""
   var fwRuleList = []
   var seenRules = {}
 
@@ -126,11 +144,13 @@ function parseStatus(text, root) {
   var sawNetBand = false
   var sawNetDns = false
   var sawData = false
+  var sawDataRaw = false
+  var sawDataCap = false
   var sawFw = false
   var isLight = false
 
-  var safeText = String(text || "").substring(0, 32768)
-  var lines = safeText.split("\n").slice(0, 200)
+  var safeText = String(text || "").substring(0, 131072)
+  var lines = safeText.split("\n").slice(0, 450)
   for (var i = 0; i < lines.length; i++) {
     var parts = lines[i].split("\t")
     if (parts[0] === "mode" && parts[1] === "light") {
@@ -141,6 +161,18 @@ function parseStatus(text, root) {
       selfHost = sanitizeText(parts[3] || "localhost")
       if (parts.length >= 5) selfIp = sanitizeText(parts[4])
       if (parts.length >= 6) selfOS = sanitizeText(parts[5])
+      if (parts.length >= 7) tsBackendState = sanitizeText(parts[6] || "Unknown")
+      if (parts.length >= 8) {
+        var rawUrl = String(parts[7] || "").trim()
+        tsAuthUrl = /^https:\/\/[^\s]+$/.test(rawUrl) ? rawUrl.substring(0, 512) : ""
+      }
+    } else if (parts[0] === "tsacct" && parts.length >= 4) {
+      var aId = sanitizeText(parts[1])
+      var aLabel = sanitizeText(parts[2])
+      var aSel = parts[3] === "1"
+      if (aId !== "" && tsAccounts.length < 20) {
+        tsAccounts.push({ id: aId, label: aLabel || aId, selected: aSel })
+      }
     } else if (parts[0] === "exitnode" && parts.length >= 2) {
       sawExitNode = true
       exitNodeHost = sanitizeText(parts[1] || "")
@@ -154,7 +186,7 @@ function parseStatus(text, root) {
       var pDns = (parts.length >= 6) ? sanitizeText(parts[5]) : ""
       var pExitNode = (parts.length >= 7) ? (parts[6] === "1" || parts[6] === "true") : false
       var pExitNodeOption = (parts.length >= 8) ? (parts[7] === "1" || parts[7] === "true") : false
-      if (peers.length < 50) {
+      if (!isMullvadHost(pDns) && !isMullvadHost(pHName) && peers.length < 100) {
         peers.push({
           host: pHName,
           ip: pPip,
@@ -164,6 +196,21 @@ function parseStatus(text, root) {
           exitNode: pExitNode,
           exitNodeOption: pExitNodeOption,
           target: pDns !== "" ? pDns : (pPip !== "" ? pPip : pHName)
+        })
+      }
+    } else if (parts[0] === "mullvad" && parts.length >= 5) {
+      var mDns = sanitizeText(parts[1])
+      var mCountry = sanitizeText(parts[2])
+      var mCity = sanitizeText(parts[3])
+      var mActive = parts[4] === "1"
+      if (mDns !== "" && mullvadNodes.length < 120) {
+        var mLabel = mCity && mCountry ? (mCity + ", " + mCountry) : (mCountry || mDns)
+        mullvadNodes.push({
+          dnsName: mDns,
+          country: mCountry,
+          city: mCity,
+          active: mActive,
+          label: mLabel
         })
       }
     } else if (parts[0] === "wifinet" && parts.length >= 3) {
@@ -214,10 +261,9 @@ function parseStatus(text, root) {
     } else if (parts[0] === "netdns" && parts.length >= 2) {
       sawNetDns = true
       dnsCurrent = sanitizeText(parts[1] || "")
+      if (parts.length >= 3 && parts[2]) dnsRegion = sanitizeText(parts[2]).toLowerCase()
+      if (parts.length >= 4) dnsServers = sanitizeText(parts[3] || "")
     } else if (parts[0] === "data" && parts.length >= 4) {
-      // data <sessionRx> <sessionTx> <todayRx> <todayTx> <iface>
-      // Session counters come from /sys/class/net (since boot, matches btop);
-      // today is vnstat's daily total. Either pair may be blank.
       sawData = true
       dataRx = sanitizeText(parts[1])
       dataTx = sanitizeText(parts[2])
@@ -225,24 +271,37 @@ function parseStatus(text, root) {
       dataTodayTx = (parts.length >= 6) ? sanitizeText(parts[4]) : ""
       dataIface = (parts.length >= 6) ? sanitizeText(parts[5]) : ""
       dataSource = dataTodayRx !== "" ? "both" : "session"
+    } else if (parts[0] === "dataraw" && parts.length >= 4) {
+      sawDataRaw = true
+      rawRxBytes = parseFloat(parts[1])
+      rawTxBytes = parseFloat(parts[2])
+      if (!isFinite(rawRxBytes) || rawRxBytes < 0) rawRxBytes = 0
+      if (!isFinite(rawTxBytes) || rawTxBytes < 0) rawTxBytes = 0
+      rawIface = sanitizeText(parts[3] || "")
+    } else if (parts[0] === "datacap" && parts.length >= 2) {
+      sawDataCap = true
+      var capParsed = parseInt(parts[1], 10)
+      dataCapBytes = (!isNaN(capParsed) && capParsed > 0) ? capParsed : 0
     } else if (parts[0] === "fw" && parts.length >= 3) {
       sawFw = true
       fwActive = parts[1] === "1"
       fwRules = Math.max(0, Math.min(parseInt(parts[2], 10) || 0, 9999))
+      if (parts.length >= 4) fwDefaultPolicy = sanitizeText(parts[3] || "")
     } else if (parts[0] === "fwrule" && parts.length >= 4) {
       var action = sanitizeText(parts[1])
       var proto = sanitizeText(parts[2])
       var port = sanitizeText(parts[3])
       var src = (parts.length >= 5) ? sanitizeText(parts[4]) : ""
       var comment = (parts.length >= 6) ? sanitizeText(parts[5]) : ""
-      var ruleKey = port + "/" + proto + ":" + src + ":" + comment
+      var ruleKey = action + ":" + port + "/" + proto + ":" + src + ":" + comment
       if (!seenRules[ruleKey] && port && port !== "any" && fwRuleList.length < 50) {
         seenRules[ruleKey] = true
         fwRuleList.push({
-          action: action,
+          action: action.toUpperCase(),
           proto: proto.toUpperCase(),
           port: port,
-          src: src === "0.0.0.0/0" ? "Anywhere" : src,
+          src: (src === "0.0.0.0/0" || src === "::/0" || src === "") ? "Anywhere" : src,
+          rawSrc: src,
           comment: comment
         })
       }
@@ -250,27 +309,25 @@ function parseStatus(text, root) {
   }
 
   root.tailscaleUp = tailscaleUp
-  root.tailscalePeers = tailscalePeers
+  if (!isLight) root.tailscalePeers = tailscalePeers
   root.selfHost = selfHost
   root.selfIp = selfIp
   root.selfOS = selfOS
+  if ("tsBackendState" in root) root.tsBackendState = tsBackendState
+  if ("tsAuthUrl" in root) root.tsAuthUrl = tsAuthUrl
   if (isLight) {
     return
   }
+  root.tsAccounts = tsAccounts
+  root.mullvadNodes = mullvadNodes
   if (sawExitNode) {
     root.exitNodeHost = exitNodeHost
     root.exitNodeIp = exitNodeIp
     root.exitNodeId = exitNodeId
     root.peers = peers
   }
-  // The panel derives `wifiNetworks` from the native Networking service and
-  // uses these polled rows only for security type and as a fallback.
   root.polledNetworks = mergeWifiList(wifiNetworks, savedProfiles)
   root.savedProfiles = savedProfiles
-  // Connection identity now comes from the native Networking service, so the
-  // polled values are only retained as fallbacks for the details it cannot
-  // report. Never overwrite the live bindings: assigning to a readonly
-  // property is a QML error.
   if (sawNetLine) {
     root.polledSsid = ssid
     root.polledIp = netIp
@@ -298,6 +355,8 @@ function parseStatus(text, root) {
   }
   if (sawNetDns) {
     root.dnsCurrent = dnsCurrent
+    if ("dnsRegion" in root) root.dnsRegion = dnsRegion || "global"
+    if ("dnsServers" in root) root.dnsServers = dnsServers
   }
   if (sawData) {
     root.dataRx = dataRx
@@ -307,13 +366,98 @@ function parseStatus(text, root) {
     root.dataIface = dataIface
     root.dataSource = dataSource
   }
+  if (sawDataRaw && typeof root.updateThroughput === "function") {
+    root.updateThroughput(rawRxBytes, rawTxBytes, rawIface)
+  }
+  if (sawDataCap && "dataCapBytes" in root) {
+    root.dataCapBytes = dataCapBytes
+  }
   if (sawFw) {
     root.fwActive = fwActive
     root.fwRules = fwRules
+    if ("fwDefaultPolicy" in root) root.fwDefaultPolicy = fwDefaultPolicy
     root.fwRuleList = fwRuleList
   }
   root.statusFresh = true
   root.statusAt = Date.now()
+}
+
+function throughputState(previous, rxBytes, txBytes, iface, nowSec) {
+  var prev = previous || {}
+  var dev = String(iface || "")
+  var rx = Number(rxBytes || 0)
+  var tx = Number(txBytes || 0)
+  var t = Number(nowSec || 0)
+  var prevTime = Number(prev.prevSampleTime || 0)
+
+  if (!isFinite(rx) || rx < 0) rx = 0
+  if (!isFinite(tx) || tx < 0) tx = 0
+
+  if (dev === "" || dev !== (prev.prevIface || "") || prevTime <= 0 || t <= prevTime) {
+    return {
+      prevIface: dev,
+      prevRxBytes: rx,
+      prevTxBytes: tx,
+      prevSampleTime: t,
+      downloadRate: 0,
+      uploadRate: 0
+    }
+  }
+
+  var dt = t - prevTime
+  var dl = Math.max(0, (rx - Number(prev.prevRxBytes || 0)) / dt)
+  var ul = Math.max(0, (tx - Number(prev.prevTxBytes || 0)) / dt)
+  return {
+    prevIface: dev,
+    prevRxBytes: rx,
+    prevTxBytes: tx,
+    prevSampleTime: t,
+    downloadRate: dl,
+    uploadRate: ul
+  }
+}
+
+function formatRate(bytesPerSec) {
+  var b = Number(bytesPerSec || 0)
+  if (!isFinite(b) || b <= 0) return "0 B/s"
+  if (b < 1024) return Math.round(b) + " B/s"
+  if (b < 1048576) return (b / 1024).toFixed(1) + " KB/s"
+  if (b < 1073741824) return (b / 1048576).toFixed(1) + " MB/s"
+  return (b / 1073741824).toFixed(2) + " GB/s"
+}
+
+function formatCapBytes(bytes) {
+  var b = Number(bytes || 0)
+  if (!isFinite(b) || b <= 0) return "Off"
+  var gb = b / 1073741824
+  if (gb >= 1) return (gb % 1 === 0 ? gb.toFixed(0) : gb.toFixed(1)) + " GB"
+  var mb = b / 1048576
+  return (mb % 1 === 0 ? mb.toFixed(0) : mb.toFixed(1)) + " MB"
+}
+
+function connectivityState(kind, connectivity, states, checksEnabled, limitedSettled) {
+  if (!kind || kind === "" || kind === "disconnected") return "none"
+  if (!checksEnabled) return "unknown"
+  if (states && connectivity === states.Portal) return "portal"
+  if (states && connectivity === states.Limited) return limitedSettled ? "limited" : "unknown"
+  if (states && connectivity === states.Full) return "full"
+  if (states && connectivity === states.None) return "none"
+  return "unknown"
+}
+
+function connectionIcon(signal, netType, tailscaleUp, connectivity) {
+  var restricted = connectivity === "portal" || connectivity === "limited"
+  if (netType === "ethernet") return restricted ? "󰈂" : "󰈀"
+  if (netType === "wifi") {
+    if (restricted) return "󰤩"
+    if (signal < 0) return "󰤮"
+    if (signal >= 75) return "󰤨"
+    if (signal >= 50) return "󰤥"
+    if (signal >= 25) return "󰤢"
+    return "󰤟"
+  }
+  if (tailscaleUp) return "󰖂"
+  return "󰤮"
 }
 
 function typeLabel(type) {
@@ -331,6 +475,15 @@ function osIcon(os) {
   return "󰾰"
 }
 
+function isDesktopOs(os) {
+  var s = String(os || "").toLowerCase()
+  return s.indexOf("linux") !== -1
+    || s.indexOf("arch") !== -1
+    || s.indexOf("darwin") !== -1
+    || s.indexOf("macos") !== -1
+    || s.indexOf("windows") !== -1
+}
+
 function signalIcon(signal, type) {
   if (type === "ethernet") return "󰈀"
   if (signal < 0) return "󰤮"
@@ -340,17 +493,8 @@ function signalIcon(signal, type) {
   return "󰤟"
 }
 
-function barIcon(signal, netType, tailscaleUp) {
-  if (netType === "ethernet") return "󰈀"
-  if (netType === "wifi") {
-    if (signal < 0) return "󰤮"
-    if (signal >= 75) return "󰤨"
-    if (signal >= 50) return "󰤥"
-    if (signal >= 25) return "󰤢"
-    return "󰤟"
-  }
-  if (tailscaleUp) return "󰖂"
-  return "󰤮"
+function barIcon(signal, netType, tailscaleUp, connectivity) {
+  return connectionIcon(signal, netType, tailscaleUp, connectivity)
 }
 
 function formatBand(freq, iface) {
@@ -370,10 +514,11 @@ function isSecured(security) {
   return s !== "" && s !== "--" && s !== "none"
 }
 
-// True when a connection failure looks like a rejected/absent passphrase
-// rather than, say, a DHCP or out-of-range problem. NetworkManager reports a
-// failed WPA 4-way handshake as "Secrets were required, but not provided", so
-// that phrasing covers both a changed password and a locked keyring.
+function isEnterprise(security) {
+  var s = String(security || "").trim().toLowerCase()
+  return s.indexOf("802.1x") !== -1 || s.indexOf("8021x") !== -1 || s.indexOf("eap") !== -1
+}
+
 function isWifiAuthError(message) {
   var s = String(message || "").toLowerCase()
   if (s === "") return false
@@ -392,19 +537,66 @@ function wifiSecurityIcon(security) {
   return isSecured(security) ? "󰌾" : ""
 }
 
+function filterPeers(peers, query) {
+  var list = Array.isArray(peers) ? peers : []
+  var q = String(query || "").trim().toLowerCase()
+  if (q === "") return list
+  var out = []
+  for (var i = 0; i < list.length; i++) {
+    var p = list[i]
+    if (!p) continue
+    var hay = (String(p.host || "") + " " + String(p.ip || "") + " " + String(p.dnsName || "") + " " + String(p.os || "")).toLowerCase()
+    if (hay.indexOf(q) !== -1) out.push(p)
+  }
+  return out
+}
+
+function filterMullvad(nodes, query) {
+  var list = Array.isArray(nodes) ? nodes : []
+  var q = String(query || "").trim().toLowerCase()
+  if (q === "") return list
+  var out = []
+  for (var i = 0; i < list.length; i++) {
+    var n = list[i]
+    if (!n) continue
+    var hay = (String(n.country || "") + " " + String(n.city || "") + " " + String(n.dnsName || "")).toLowerCase()
+    if (hay.indexOf(q) !== -1) out.push(n)
+  }
+  return out
+}
+
+function isValidSourceCidr(src) {
+  var s = String(src || "").trim()
+  if (s === "" || s === "any" || s === "Anywhere") return true
+  if (s.charAt(0) === "-") return false
+  return /^[0-9a-fA-F.:/]+$/.test(s) && s.length <= 64
+}
+
 if (typeof module !== "undefined") {
   module.exports = {
+    captivePortalUrl: captivePortalUrl,
     sanitizeText: sanitizeText,
     sanitizeSsid: sanitizeSsid,
+    isMullvadHost: isMullvadHost,
     parseStatus: parseStatus,
     mergeWifiList: mergeWifiList,
+    throughputState: throughputState,
+    formatRate: formatRate,
+    formatCapBytes: formatCapBytes,
+    connectivityState: connectivityState,
+    connectionIcon: connectionIcon,
     typeLabel: typeLabel,
     osIcon: osIcon,
+    isDesktopOs: isDesktopOs,
     signalIcon: signalIcon,
     barIcon: barIcon,
     formatBand: formatBand,
     isSecured: isSecured,
+    isEnterprise: isEnterprise,
     isWifiAuthError: isWifiAuthError,
-    wifiSecurityIcon: wifiSecurityIcon
+    wifiSecurityIcon: wifiSecurityIcon,
+    filterPeers: filterPeers,
+    filterMullvad: filterMullvad,
+    isValidSourceCidr: isValidSourceCidr
   }
 }

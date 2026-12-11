@@ -27,22 +27,38 @@ Panel {
   readonly property color dimColor: Qt.darker(foreground, 1.4)
   readonly property string scriptDir: Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "").replace(/\/+$/, "")
 
+  // ---------- configurable settings via shell.json ----------
+  readonly property bool pingEnabled: root.setting("pingEnabled", true) !== false
+  readonly property bool showTailnetTab: root.setting("showTailnet", true) !== false
+  readonly property bool showFirewallTab: root.setting("showFirewall", true) !== false
+  readonly property string configuredDefaultTab: {
+    var t = String(root.setting("defaultTab", "network"))
+    if (t === "tailnet" && showTailnetTab) return "tailnet"
+    if (t === "firewall" && showFirewallTab) return "firewall"
+    return "network"
+  }
+
   // Active view tab: "network" | "tailnet" | "firewall"
-  property string currentTab: "network"
+  property string currentTab: configuredDefaultTab
+  property int navIndex: -1
+
+  function visibleTabs() {
+    var tabs = ["network"]
+    if (showTailnetTab) tabs.push("tailnet")
+    if (showFirewallTab) tabs.push("firewall")
+    return tabs
+  }
 
   function cycleTab(delta) {
-    var tabs = ["network", "tailnet", "firewall"]
+    var tabs = visibleTabs()
     var idx = tabs.indexOf(currentTab)
     if (idx < 0) idx = 0
     currentTab = tabs[(idx + delta + tabs.length) % tabs.length]
   }
 
+  onCurrentTabChanged: navIndex = -1
+
   // ---------- native network state (Quickshell.Networking) ----------
-  // Connection state comes from NetworkManager over D-Bus, not from parsing
-  // nmcli output. This is signal-driven, so there is no poll that can miss, no
-  // partial read that looks like a disconnect, and no flicker. status.sh is
-  // still used for details Networking does not expose (frequency, bitrate,
-  // latency, tailscale, firewall).
   readonly property bool nmAvailable: Networking.backend === NetworkBackendType.NetworkManager
   readonly property var netDevices: Networking.devices ? Networking.devices.values : []
 
@@ -62,12 +78,8 @@ Panel {
   readonly property var wiredDev: findNetDevice(DeviceType.Wired)
   readonly property var wifiNetworkObjects: wifiDev && wifiDev.networks ? wifiDev.networks.values : []
 
-  // NetworkManager only fills the device's network list while scanning is
-  // enabled, and the flag lives on the shared device (one instance per
-  // monitor), so track which device this widget turned it on for and always
-  // turn it back off when the panel finishes hiding (scannerEnabled is a
-  // synchronous ~80-100ms D-Bus write, so never run it on frame 1 or during
-  // the close animation).
+  // Deferred D-Bus scanner toggle (~80-100ms synchronous D-Bus write) so
+  // opening and closing animations never stall on frame 1.
   property var scannerDev: null
   function setScanner(enabled) {
     var target = root.opened ? root.wifiDev : null
@@ -102,8 +114,6 @@ Panel {
   }
   readonly property var connectedWifi: findConnectedWifi()
 
-  // Which link is actually carrying traffic. Wired wins when both are up,
-  // matching the default route. VPN and bridge devices are excluded.
   readonly property string liveKind: {
     if (wiredDev && wiredDev.connected) return "ethernet"
     if (connectedWifi) return "wifi"
@@ -113,7 +123,6 @@ Panel {
   readonly property var liveDevice: liveKind === "ethernet" ? wiredDev : (liveKind === "wifi" ? wifiDev : null)
   readonly property bool wifiRadio: nmAvailable ? Networking.wifiEnabled : true
 
-  // Signal strength 0-100 from the live network object; -1 when unknown.
   readonly property int signal: {
     if (liveKind !== "wifi") return -1
     if (connectedWifi && connectedWifi.signalStrength >= 0) {
@@ -123,13 +132,58 @@ Panel {
   }
   property int signalFallback: -1
 
+  // ---------- captive portal & connectivity ----------
+  readonly property bool connectivityChecksEnabled: nmAvailable
+    && Networking.canCheckConnectivity && Networking.connectivityCheckEnabled
+  readonly property bool nativeLimited: Networking.connectivity === NetworkConnectivity.Limited
+  property bool limitedSettled: false
+  onNativeLimitedChanged: if (!nativeLimited) limitedSettled = false
+  Timer {
+    id: limitedSettle
+    interval: 3000
+    running: root.nativeLimited
+    onTriggered: root.limitedSettled = true
+  }
+  readonly property string connectivity: Model.connectivityState(
+    liveKind === "" ? "disconnected" : liveKind,
+    Networking.connectivity,
+    {
+      Portal: NetworkConnectivity.Portal,
+      Limited: NetworkConnectivity.Limited,
+      Full: NetworkConnectivity.Full,
+      None: NetworkConnectivity.None
+    },
+    connectivityChecksEnabled,
+    limitedSettled
+  )
+  readonly property bool hasCaptivePortal: connectivity === "portal"
+  readonly property bool restricted: hasCaptivePortal || connectivity === "limited"
+
+  Timer {
+    id: connectivityPoll
+    interval: 10000
+    repeat: true
+    running: root.restricted && root.connectivityChecksEnabled
+    onTriggered: if (root.liveKind !== "") Networking.checkConnectivity()
+  }
+
   // ---------- live status ----------
   property bool tailscaleUp: false
   property int tailscalePeers: 0
   property string selfHost: "localhost"
   property string selfIp: ""
   property string selfOS: "linux"
+  property string tsBackendState: "Unknown"
+  property string tsAuthUrl: ""
+  readonly property bool tsNeedsLogin: tsBackendState === "NeedsLogin"
+  property var tsAccounts: []
   property var peers: []
+  property string peerQuery: ""
+  readonly property var filteredPeers: Model.filterPeers(peers, peerQuery)
+  property var mullvadNodes: []
+  property bool mullvadOpen: false
+  property string mullvadQuery: ""
+  readonly property var filteredMullvad: Model.filterMullvad(mullvadNodes, mullvadQuery)
   readonly property int onlinePeerCount: {
     var n = 0
     for (var i = 0; i < peers.length; i++) {
@@ -155,14 +209,47 @@ Panel {
   property string bandSelected: ""
   property string bandAvailable: ""
   property string dnsCurrent: ""
+  property string dnsRegion: "global"
+  property string dnsServers: ""
+  readonly property var dnsProviders: dnsRegion === "cn"
+    ? ["DHCP", "AliDNS", "Mullvad", "Custom"]
+    : ["DHCP", "Cloudflare", "Google", "Mullvad", "Custom"]
   property string dataRx: ""
   property string dataTx: ""
   property string dataTodayRx: ""
   property string dataTodayTx: ""
   property string dataIface: ""
   property string dataSource: ""
+  property real dataCapBytes: 0
+  property string customCapGb: ""
+
+  // Live Rx/Tx throughput
+  property string prevIface: ""
+  property real prevRxBytes: 0
+  property real prevTxBytes: 0
+  property real prevSampleTime: 0
+  property real downloadRate: 0
+  property real uploadRate: 0
+  readonly property bool hasRate: prevSampleTime > 0 && prevIface !== ""
+
+  function updateThroughput(rxBytes, txBytes, iface) {
+    var next = Model.throughputState({
+      prevIface: prevIface,
+      prevRxBytes: prevRxBytes,
+      prevTxBytes: prevTxBytes,
+      prevSampleTime: prevSampleTime
+    }, rxBytes, txBytes, iface, Date.now() / 1000)
+    prevIface = next.prevIface
+    prevRxBytes = next.prevRxBytes
+    prevTxBytes = next.prevTxBytes
+    prevSampleTime = next.prevSampleTime
+    downloadRate = next.downloadRate
+    uploadRate = next.uploadRate
+  }
+
   property bool fwActive: false
   property int fwRules: 0
+  property string fwDefaultPolicy: ""
   property var fwRuleList: []
   property bool statusFresh: false
   property double statusAt: 0
@@ -228,9 +315,14 @@ Panel {
   }
   property var savedProfiles: []
 
-  // Wi-Fi inline password and action state
+  // Wi-Fi inline password, enterprise identity, hidden SSID, and action state
   property string wifiPasswordSsid: ""
   property string wifiPasswordText: ""
+  property string wifiIdentityText: ""
+  property bool wifiPasswordRevealed: false
+  property bool hiddenWifiOpen: false
+  property string hiddenSsidText: ""
+  property string hiddenPasswordText: ""
   property string wifiActionSsid: ""
   property string wifiActionKind: ""
   property string wifiErrorSsid: ""
@@ -240,13 +332,16 @@ Panel {
   property string _actionStderrText: ""
   property string _actionStdoutText: ""
 
-  readonly property bool haveTailscale: tailscaleUp || tailscalePeers > 0 || selfIp !== ""
+  readonly property bool haveTailscale: tailscaleUp || tailscalePeers > 0 || selfIp !== "" || tsNeedsLogin
   readonly property bool haveFirewall: fwActive || fwRules > 0
-  readonly property string barText: Model.barIcon(signal, netType, tailscaleUp)
+  readonly property string barText: Model.barIcon(signal, netType, tailscaleUp, connectivity)
 
-  // ---------- input fields ----------
+  // ---------- firewall input fields ----------
   property string fwNewPort: ""
   property string fwNewProto: "tcp"
+  property string fwNewMode: "allow"
+  property string fwNewFrom: ""
+  property string fwNewComment: ""
 
   function refresh(forceFull) {
     if (statusProc.running) return
@@ -268,7 +363,7 @@ Panel {
     actionProc.running = true
   }
 
-  function connectWifi(ssid, password, security) {
+  function connectWifi(ssid, password, security, identity, hidden) {
     if (!ssid || root.wifiActionSsid !== "" || actionProc.running) return
     root.wifiActionSsid = ssid
     root.wifiActionKind = "connect"
@@ -276,16 +371,20 @@ Panel {
     root.wifiErrorMsg = ""
     root.wifiErrorNeedsPassword = false
     actionProc.stdinSecret = (password !== undefined && password !== null && password !== "") ? password : ""
-    if (actionProc.stdinSecret !== "") {
-      root.runAction(["wifi-connect", ssid, "--stdin", security || ""])
-    } else {
-      root.runAction(["wifi-connect", ssid])
-    }
+    var args = ["wifi-connect", ssid]
+    if (actionProc.stdinSecret !== "") args.push("--stdin")
+    if (security) args.push("--sec", security)
+    if (identity) args.push("--identity", identity)
+    if (hidden) args.push("--hidden")
+    root.runAction(args)
   }
 
   function openWifiPassword(ssid) {
+    root.hiddenWifiOpen = false
     root.wifiPasswordSsid = ssid
     root.wifiPasswordText = ""
+    root.wifiIdentityText = ""
+    root.wifiPasswordRevealed = false
   }
 
   function requestForgetWifi(ssid) {
@@ -318,11 +417,24 @@ Panel {
     actionProc.stdinSecret = ""
     root.wifiPasswordSsid = ""
     root.wifiPasswordText = ""
+    root.wifiIdentityText = ""
+    root.wifiPasswordRevealed = false
     if (root.wifiErrorNeedsPassword) {
       root.wifiErrorSsid = ""
       root.wifiErrorMsg = ""
     }
     root.wifiErrorNeedsPassword = false
+    Qt.callLater(function() {
+      if (root.opened && panel.loadedContent && panel.loadedContent.keyCatcher) {
+        panel.loadedContent.keyCatcher.forceActiveFocus()
+      }
+    })
+  }
+
+  function cancelHiddenWifi() {
+    root.hiddenWifiOpen = false
+    root.hiddenSsidText = ""
+    root.hiddenPasswordText = ""
     Qt.callLater(function() {
       if (root.opened && panel.loadedContent && panel.loadedContent.keyCatcher) {
         panel.loadedContent.keyCatcher.forceActiveFocus()
@@ -382,22 +494,33 @@ Panel {
     return true
   }
 
-  function summonSpeedTest() {
+  function openCaptivePortal() {
+    if (!hasCaptivePortal) return
+    Util.execArgv(["omarchy-network-captive-portal", Model.captivePortalUrl])
     root.close()
-    if (root.bar && root.bar.shell) {
-      root.bar.shell.summon("omarchy.speedtest")
-    } else {
-      Quickshell.execDetached(["omarchy-shell", "shell", "summon", "omarchy.speedtest"])
-    }
+  }
+
+  function summonShellPanel(panelId, payloadObj) {
+    root.close()
+    var payload = JSON.stringify(payloadObj || ({}))
+    if (root.bar && root.bar.shell && root.bar.shell.summon(panelId, payload)) return
+    Quickshell.execDetached(["omarchy-shell", "shell", "summon", panelId, payload])
+  }
+
+  function summonSpeedTest() {
+    var conn = root.netType === "wifi"
+      ? (root.ssid || "Wi-Fi")
+      : (root.netType === "ethernet" ? strings.t("network.type.ethernet") : "")
+    summonShellPanel("omarchy.speedtest", conn ? ({ connection: conn }) : ({}))
   }
 
   function summonWifiQr() {
-    root.close()
-    if (root.bar && root.bar.shell) {
-      root.bar.shell.summon("omarchy.wifiqr")
-    } else {
-      Quickshell.execDetached(["omarchy-shell", "shell", "summon", "omarchy.wifiqr"])
+    var payload = ({})
+    if (root.netType === "wifi" && root.netIface) {
+      payload.iface = root.netIface
+      if (root.ssid) payload.ssid = root.ssid
     }
+    summonShellPanel("omarchy.wifiqr", payload)
   }
 
   function omarchyNotify(message) {
@@ -422,9 +545,41 @@ Panel {
     return parts.length > 0 ? parts.join(" · ") : strings.t("common.connected")
   }
 
+  function moveNavCursor(delta) {
+    var len = 0
+    if (currentTab === "network") len = wifiNetworks.length
+    else if (currentTab === "tailnet") len = filteredPeers.length
+    else if (currentTab === "firewall") len = fwRuleList.length
+    if (len <= 0) { navIndex = -1; return }
+    if (navIndex < 0) navIndex = delta > 0 ? 0 : len - 1
+    else navIndex = Math.max(0, Math.min(len - 1, navIndex + delta))
+  }
+
+  function activateNavCursor() {
+    if (navIndex < 0) return
+    if (currentTab === "network" && navIndex < wifiNetworks.length) {
+      var net = wifiNetworks[navIndex]
+      if (!net) return
+      if ((net.known && wifiErrorSsid !== net.ssid) || !Model.isSecured(net.security)) {
+        connectWifi(net.ssid)
+      } else {
+        openWifiPassword(net.ssid)
+        wifiErrorSsid = ""
+        wifiErrorMsg = ""
+      }
+    } else if (currentTab === "tailnet" && navIndex < filteredPeers.length) {
+      var p = filteredPeers[navIndex]
+      if (p && p.online) sendPeerFile(p)
+    } else if (currentTab === "firewall" && navIndex < fwRuleList.length) {
+      var r = fwRuleList[navIndex]
+      if (r) runAction(["fw-close", r.port, r.proto.toLowerCase(), r.rawSrc || "", r.action.toLowerCase()])
+    }
+  }
+
   Process {
     id: statusProc
     command: [root.scriptDir + "/status.sh", "--light"]
+    environment: ({ OMARCHY_LINK_NO_PING: root.pingEnabled ? "0" : "1" })
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: Model.parseStatus(text, root)
@@ -463,6 +618,9 @@ Panel {
           root.wifiErrorNeedsPassword = false
           root.wifiPasswordSsid = ""
           root.wifiPasswordText = ""
+          root.wifiIdentityText = ""
+          root.wifiPasswordRevealed = false
+          root.cancelHiddenWifi()
         }
         root.wifiActionSsid = ""
         root.wifiActionKind = ""
@@ -549,15 +707,20 @@ Panel {
       wifiSyncTimer.stop()
       if (!panel.visible) releaseScanner()
       root.wifiForgetSsid = ""
+      root.navIndex = -1
+      root.prevSampleTime = 0
+      root.downloadRate = 0
+      root.uploadRate = 0
       panel.activeDropPaths = []
       cancelWifiPassword()
+      cancelHiddenWifi()
     }
   }
 
-  // Full refresh every 5s while the panel is open; lightweight background check
-  // every 30s while closed (Tailscale bar-icon state + optional daily data cap).
+  // Full refresh every 3s while open (for smooth throughput & latency);
+  // lightweight --light check every 30s while closed.
   Timer {
-    interval: root.opened ? 5000 : 30000
+    interval: root.opened ? 3000 : 30000
     running: true
     repeat: true
     onTriggered: root.refresh(false)
@@ -572,7 +735,10 @@ Panel {
       anchors.fill: parent
       bar: root.bar
       text: root.barText
-      tooltipText: strings.t("panel.title")
+      active: root.restricted
+      tooltipText: root.hasCaptivePortal
+        ? strings.t("network.signInRequired")
+        : (root.restricted ? strings.t("network.limitedAccess") : strings.t("panel.title"))
       onPressed: function(_button) { root.toggle() }
     }
 
@@ -589,7 +755,7 @@ Panel {
       anchors.fill: parent
       keys: ["text/uri-list"]
       onEntered: function(drag) {
-        if (drag.hasUrls) {
+        if (drag.hasUrls && root.showTailnetTab) {
           drag.accept(Qt.CopyAction)
           root.currentTab = "tailnet"
           if (!root.opened) root.open()
@@ -613,7 +779,7 @@ Panel {
     open: root.opened
     onVisibleChanged: if (!visible && !root.opened) root.releaseScanner()
     focusTarget: panel.loadedContent ? panel.loadedContent.keyCatcher : null
-    contentWidth: panel.fittedContentWidth(Style.space(480))
+    contentWidth: panel.fittedContentWidth(Style.space(490))
     contentHeight: Math.min(Style.space(760), panel.fittedContentHeight(panel.loadedContentHeight, Style.space(760)))
 
     content: Item {
@@ -624,19 +790,24 @@ Panel {
       PanelKeyCatcher {
         id: keyCatcher
         anchors.fill: parent
-        blocked: root.wifiPasswordSsid !== "" || root.wifiForgetSsid !== "" || sharedCopyPopup.opened
+        blocked: root.wifiPasswordSsid !== ""
+          || root.hiddenWifiOpen
+          || root.wifiForgetSsid !== ""
+          || sharedCopyPopup.opened
         onCloseRequested: {
           if (panel.activeDropPaths.length > 0) panel.activeDropPaths = []
           else root.close()
         }
         onTabRequested: function(direction) { root.switchPanel(direction) }
-        onMoveRequested: function(dx, _dy) {
+        onMoveRequested: function(dx, dy) {
           if (dx !== 0) root.cycleTab(dx > 0 ? 1 : -1)
+          if (dy !== 0) root.moveNavCursor(dy > 0 ? 1 : -1)
         }
+        onActivateRequested: root.activateNavCursor()
         onTextKey: function(t) {
           if (t === "1") root.currentTab = "network"
-          else if (t === "2") root.currentTab = "tailnet"
-          else if (t === "3") root.currentTab = "firewall"
+          else if (t === "2" && root.showTailnetTab) root.currentTab = "tailnet"
+          else if (t === "3" && root.showFirewallTab) root.currentTab = "firewall"
           else if (t === "r" || t === "R") root.refresh(true)
         }
       }
@@ -675,8 +846,7 @@ Panel {
         }
       }
 
-      // Background DropArea behind ScrollView so peer cards receive drops first
-      // when hovering directly over a peer row, while empty-space drops still work.
+      // Background DropArea behind Flickable so peer cards receive drops first
       DropArea {
         id: bigDropArea
         anchors.fill: parent
@@ -715,11 +885,11 @@ Panel {
             title: strings.t("panel.title")
             meta: {
               var items = []
-              if (root.tailscaleUp) {
+              if (root.showTailnetTab && root.tailscaleUp) {
                 items.push(strings.tn("panel.meta.tailnet", root.tailscalePeers).arg(Commons.I18n.formatNumber(root.tailscalePeers)))
               }
               if (root.ssid !== "") items.push(root.ssid)
-              if (root.fwActive) {
+              if (root.showFirewallTab && root.fwActive) {
                 items.push(strings.t("panel.meta.ufwActive").arg(Commons.I18n.formatNumber(root.fwRules)))
               }
               return items.length > 0 ? items.join(" · ") : strings.t("panel.offline")
@@ -730,7 +900,9 @@ Panel {
               Text {
                 text: Model.signalIcon(root.signal, root.netType)
                 textFormat: Text.PlainText
-                color: root.signal >= 0 || root.tailscaleUp ? Commons.Color.accent : root.foreground
+                color: root.restricted
+                  ? Commons.Color.urgent
+                  : (root.signal >= 0 || root.tailscaleUp ? Commons.Color.accent : root.foreground)
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.display
               }
@@ -739,11 +911,14 @@ Panel {
 
           // ---------- Flat Segmented Tab Bar ----------
           Row {
+            id: tabBarRow
             width: parent.width
             spacing: Style.space(4)
+            readonly property int tabCount: 1 + (root.showTailnetTab ? 1 : 0) + (root.showFirewallTab ? 1 : 0)
+            readonly property real tabWidth: (width - spacing * Math.max(0, tabCount - 1)) / Math.max(1, tabCount)
 
             FlatTabButton {
-              width: (parent.width - Style.space(8)) / 3
+              width: tabBarRow.tabWidth
               label: strings.t("tab.network")
               icon: Model.signalIcon(root.signal, root.netType)
               badge: root.signal >= 0 ? Commons.I18n.formatNumber(root.signal) + "%" : ""
@@ -752,7 +927,8 @@ Panel {
             }
 
             FlatTabButton {
-              width: (parent.width - Style.space(8)) / 3
+              visible: root.showTailnetTab
+              width: tabBarRow.tabWidth
               label: strings.t("tab.tailnet")
               useTailscaleIcon: true
               badge: root.tailscaleUp ? Commons.I18n.formatNumber(root.tailscalePeers) : ""
@@ -761,7 +937,8 @@ Panel {
             }
 
             FlatTabButton {
-              width: (parent.width - Style.space(8)) / 3
+              visible: root.showFirewallTab
+              width: tabBarRow.tabWidth
               label: strings.t("tab.firewall")
               icon: "󰒃"
               badge: root.fwActive ? Commons.I18n.formatNumber(root.fwRules) : strings.t("tab.firewall.off")
@@ -779,6 +956,21 @@ Panel {
             visible: root.currentTab === "network"
             width: parent.width
             spacing: Style.space(10)
+
+            // Captive Portal Banner
+            Button {
+              visible: root.hasCaptivePortal
+              width: parent.width
+              text: strings.t("network.captivePortal")
+              iconText: "󰏌"
+              foreground: Commons.Color.urgent
+              accent: Commons.Color.urgent
+              fontFamily: root.fontFamily
+              verticalPadding: Style.space(8)
+              bordered: true
+              active: true
+              onClicked: root.openCaptivePortal()
+            }
 
             BorderSurface {
               width: parent.width
@@ -811,7 +1003,7 @@ Panel {
                       textFormat: Text.PlainText
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.title
-                      color: Commons.Color.accent
+                      color: root.restricted ? Commons.Color.urgent : Commons.Color.accent
                       anchors.verticalCenter: parent.verticalCenter
                     }
 
@@ -897,7 +1089,7 @@ Panel {
 
                 PanelSeparator { width: parent.width }
 
-                // Diagnostics & Info Rows (connected)
+                // Diagnostics & Info Rows (always mounted while connected to avoid reflow)
                 Column {
                   visible: root.ssid !== "" || root.netType === "ethernet"
                   width: parent.width
@@ -940,6 +1132,19 @@ Panel {
                         ? ((root.routerPing !== "" ? "󰑩 " + root.routerPing + " ms" : "")
                           + (root.routerPing !== "" && root.internetPing !== "" ? "   " : "")
                           + (root.internetPing !== "" ? "󰖟 " + root.internetPing + " ms" : ""))
+                        : "—"
+                    }
+                  }
+
+                  Row {
+                    width: parent.width
+                    spacing: Style.space(12)
+
+                    InfoRow {
+                      width: parent.width
+                      label: strings.t("network.label.throughput")
+                      value: root.hasRate
+                        ? ("󰇚 " + Model.formatRate(root.downloadRate) + "   󰕒 " + Model.formatRate(root.uploadRate))
                         : "—"
                     }
                   }
@@ -1006,17 +1211,22 @@ Panel {
                     interactive: contentHeight > height
                     ScrollBar.vertical: ScrollBar { policy: wifiListView.contentHeight > wifiListView.height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff }
                     model: root.wifiNetworks
+                    currentIndex: root.currentTab === "network" ? root.navIndex : -1
+                    onCurrentIndexChanged: if (currentIndex >= 0) positionViewAtIndex(currentIndex, ListView.Contain)
 
                     delegate: BorderSurface {
                       id: netCard
                       required property var modelData
                       required property int index
+                      readonly property bool hasCursor: root.currentTab === "network" && root.navIndex === index
                       width: wifiListView.width
                       implicitHeight: netCardCol.implicitHeight + Style.space(16)
                       height: implicitHeight
-                      color: Style.normalFillFor(root.foreground, Commons.Color.accent)
+                      color: hasCursor
+                        ? Style.selectedFillFor(root.foreground, Commons.Color.accent)
+                        : Style.normalFillFor(root.foreground, Commons.Color.accent)
                       radius: Style.cornerRadius
-                      borderSpec: Border.controlSpec("normal", root.foreground, Commons.Color.accent)
+                      borderSpec: Border.controlSpec(hasCursor ? "focus" : "normal", root.foreground, Commons.Color.accent)
 
                       Column {
                         id: netCardCol
@@ -1184,8 +1394,7 @@ Panel {
                           }
                         }
 
-                        // Inline password entry area: loaded lazily only for the active row
-                        // so BoundedTextField (FontMetrics, TextMetrics, Process) isn't built per AP.
+                        // Lazy inline password & optional 802.1X identity prompt
                         Loader {
                           width: parent.width
                           active: root.wifiPasswordSsid === netCard.modelData.ssid
@@ -1195,8 +1404,27 @@ Panel {
                           sourceComponent: Column {
                             width: parent ? parent.width : 0
                             spacing: Style.space(6)
+                            readonly property bool enterprise: Model.isEnterprise(netCard.modelData.security)
 
                             PanelSeparator { width: parent.width }
+
+                            BoundedTextField {
+                              id: wifiIdentityInput
+                              visible: parent.enterprise
+                              width: parent.width
+                              maxLength: 128
+                              placeholderText: strings.t("network.identityPlaceholder")
+                              text: root.wifiPasswordSsid === netCard.modelData.ssid ? root.wifiIdentityText : ""
+                              font.family: root.fontFamily
+                              font.pixelSize: Style.font.bodySmall
+                              foreground: root.foreground
+                              scriptDir: root.scriptDir
+                              enabled: root.wifiActionSsid === ""
+                              activeFocusOnTab: true
+                              onTextChanged: if (root.wifiPasswordSsid === netCard.modelData.ssid && text !== root.wifiIdentityText) root.wifiIdentityText = text
+                              onAccepted: wifiPwInput.forceActiveFocus()
+                              Keys.onEscapePressed: root.cancelWifiPassword()
+                            }
 
                             Row {
                               width: parent.width
@@ -1204,8 +1432,9 @@ Panel {
 
                               BoundedTextField {
                                 id: wifiPwInput
-                                width: parent.width - inlineConnectBtn.implicitWidth - inlineCancelBtn.implicitWidth - Style.space(12)
+                                width: parent.width - revealPwBtn.implicitWidth - inlineConnectBtn.implicitWidth - inlineCancelBtn.implicitWidth - Style.space(18)
                                 password: true
+                                revealed: root.wifiPasswordRevealed
                                 maxLength: 256
                                 placeholderText: root.wifiErrorNeedsPassword && root.wifiErrorSsid === netCard.modelData.ssid
                                   ? strings.t("network.newPasswordPlaceholder")
@@ -1219,12 +1448,22 @@ Panel {
                                 activeFocusOnTab: true
                                 onTextChanged: if (root.wifiPasswordSsid === netCard.modelData.ssid && text !== root.wifiPasswordText) root.wifiPasswordText = text
                                 onAccepted: {
-                                  if (text.length > 0 && root.wifiActionSsid === "") {
-                                    root.connectWifi(netCard.modelData.ssid, text, netCard.modelData.security)
+                                  if (text.length > 0 && root.wifiActionSsid === "" && (!enterprise || root.wifiIdentityText.length > 0)) {
+                                    root.connectWifi(netCard.modelData.ssid, text, netCard.modelData.security, root.wifiIdentityText, false)
                                   }
                                 }
                                 Keys.onEscapePressed: root.cancelWifiPassword()
-                                Component.onCompleted: Qt.callLater(forceActiveFocus)
+                                Component.onCompleted: Qt.callLater(enterprise ? wifiIdentityInput.forceActiveFocus : forceActiveFocus)
+                              }
+
+                              PanelActionButton {
+                                id: revealPwBtn
+                                iconText: root.wifiPasswordRevealed ? "󰈉" : "󰈈"
+                                tooltipText: root.wifiPasswordRevealed ? strings.t("network.tooltip.hidePassword") : strings.t("network.tooltip.showPassword")
+                                foreground: root.foreground
+                                fontFamily: root.fontFamily
+                                anchors.verticalCenter: parent.verticalCenter
+                                onClicked: root.wifiPasswordRevealed = !root.wifiPasswordRevealed
                               }
 
                               Button {
@@ -1236,9 +1475,9 @@ Panel {
                                 fontFamily: root.fontFamily
                                 bordered: true
                                 activeFocusOnTab: true
-                                enabled: root.wifiPasswordText.length > 0 && root.wifiActionSsid === ""
+                                enabled: root.wifiPasswordText.length > 0 && root.wifiActionSsid === "" && (!enterprise || root.wifiIdentityText.length > 0)
                                 anchors.verticalCenter: parent.verticalCenter
-                                onClicked: root.connectWifi(netCard.modelData.ssid, root.wifiPasswordText, netCard.modelData.security)
+                                onClicked: root.connectWifi(netCard.modelData.ssid, root.wifiPasswordText, netCard.modelData.security, root.wifiIdentityText, false)
                               }
 
                               Button {
@@ -1272,9 +1511,111 @@ Panel {
                       }
                     }
                   }
+
+                  // Hidden SSID connect trigger & lazy form
+                  Text {
+                    visible: !root.hiddenWifiOpen
+                    text: strings.t("network.hiddenButton")
+                    textFormat: Text.PlainText
+                    color: hiddenToggleMouse.containsMouse ? Commons.Color.accent : root.dimColor
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    MouseArea {
+                      id: hiddenToggleMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: {
+                        root.cancelWifiPassword()
+                        root.hiddenWifiOpen = true
+                      }
+                    }
+                  }
+
+                  Loader {
+                    width: parent.width
+                    active: root.hiddenWifiOpen
+                    visible: active
+                    sourceComponent: BorderSurface {
+                      width: parent ? parent.width : 0
+                      implicitHeight: hiddenCol.implicitHeight + Style.space(12)
+                      color: Style.normalFillFor(root.foreground, Commons.Color.accent)
+                      radius: Style.cornerRadius
+                      borderSpec: Border.controlSpec("normal", root.foreground, Commons.Color.accent)
+
+                      Column {
+                        id: hiddenCol
+                        anchors.fill: parent
+                        anchors.margins: Style.space(6)
+                        spacing: Style.space(6)
+
+                        Row {
+                          width: parent.width
+                          spacing: Style.space(6)
+
+                          BoundedTextField {
+                            id: hiddenSsidField
+                            width: (parent.width - hiddenConnectBtn.implicitWidth - hiddenCancelBtn.implicitWidth - Style.space(18)) * 0.5
+                            maxLength: 128
+                            placeholderText: strings.t("network.hiddenSsidPlaceholder")
+                            text: root.hiddenSsidText
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.font.bodySmall
+                            foreground: root.foreground
+                            scriptDir: root.scriptDir
+                            onTextChanged: if (text !== root.hiddenSsidText) root.hiddenSsidText = text
+                            onAccepted: hiddenPwField.forceActiveFocus()
+                            Keys.onEscapePressed: root.cancelHiddenWifi()
+                            Component.onCompleted: Qt.callLater(forceActiveFocus)
+                          }
+
+                          BoundedTextField {
+                            id: hiddenPwField
+                            width: (parent.width - hiddenConnectBtn.implicitWidth - hiddenCancelBtn.implicitWidth - Style.space(18)) * 0.5
+                            password: true
+                            maxLength: 256
+                            placeholderText: strings.t("network.hiddenPasswordPlaceholder")
+                            text: root.hiddenPasswordText
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.font.bodySmall
+                            foreground: root.foreground
+                            scriptDir: root.scriptDir
+                            onTextChanged: if (text !== root.hiddenPasswordText) root.hiddenPasswordText = text
+                            onAccepted: {
+                              if (root.hiddenSsidText.length > 0 && root.wifiActionSsid === "") {
+                                root.connectWifi(root.hiddenSsidText, root.hiddenPasswordText, "", "", true)
+                              }
+                            }
+                            Keys.onEscapePressed: root.cancelHiddenWifi()
+                          }
+
+                          PanelActionButton {
+                            id: hiddenConnectBtn
+                            iconText: "󰄬"
+                            tooltipText: strings.t("common.connect")
+                            foreground: Commons.Color.accent
+                            fontFamily: root.fontFamily
+                            enabled: root.hiddenSsidText.length > 0 && root.wifiActionSsid === ""
+                            anchors.verticalCenter: parent.verticalCenter
+                            onClicked: root.connectWifi(root.hiddenSsidText, root.hiddenPasswordText, "", "", true)
+                          }
+
+                          PanelActionButton {
+                            id: hiddenCancelBtn
+                            iconText: "󰅙"
+                            tooltipText: strings.t("common.cancel")
+                            foreground: root.dimColor
+                            fontFamily: root.fontFamily
+                            anchors.verticalCenter: parent.verticalCenter
+                            onClicked: root.cancelHiddenWifi()
+                          }
+                        }
+                      }
+                    }
+                  }
                 }
 
-                // Band Steering & DNS Presets
+                // Band Steering, DNS Presets & Data Cap
                 Column {
                   width: parent.width
                   spacing: Style.space(8)
@@ -1330,34 +1671,98 @@ Panel {
                       horizontalAlignment: Text.AlignRight
                       anchors.verticalCenter: parent.verticalCenter
                     }
+                    Column {
+                      width: parent.width - Style.space(102)
+                      spacing: Style.space(3)
+                      anchors.verticalCenter: parent.verticalCenter
+
+                      Row {
+                        spacing: Style.space(4)
+                        Repeater {
+                          model: root.dnsProviders
+                          SelectableChip {
+                            required property string modelData
+                            label: modelData
+                            active: root.dnsCurrent.indexOf(modelData) !== -1
+                            onClicked: root.runAction(["set-dns", modelData])
+                          }
+                        }
+                      }
+
+                      Text {
+                        visible: root.dnsServers !== ""
+                        text: strings.t("network.dnsServers").arg(root.dnsServers)
+                        textFormat: Text.PlainText
+                        color: root.dimColor
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        elide: Text.ElideRight
+                        width: parent.width
+                      }
+                    }
+                  }
+
+                  Row {
+                    width: parent.width
+                    spacing: Style.space(12)
+
+                    Text {
+                      text: strings.t("network.label.dataCap")
+                      textFormat: Text.PlainText
+                      color: root.dimColor
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.bodySmall
+                      width: Style.space(90)
+                      horizontalAlignment: Text.AlignRight
+                      anchors.verticalCenter: parent.verticalCenter
+                    }
                     Row {
                       spacing: Style.space(4)
                       anchors.verticalCenter: parent.verticalCenter
 
                       SelectableChip {
-                        label: "DHCP"
-                        active: root.dnsCurrent.indexOf("DHCP") !== -1
-                        onClicked: root.runAction(["set-dns", "DHCP"])
+                        label: strings.t("network.cap.off")
+                        active: root.dataCapBytes <= 0
+                        onClicked: root.runAction(["set-data-cap", "off"])
                       }
                       SelectableChip {
-                        label: "Cloudflare"
-                        active: root.dnsCurrent.indexOf("Cloudflare") !== -1
-                        onClicked: root.runAction(["set-dns", "Cloudflare"])
+                        label: "1 GB"
+                        active: root.dataCapBytes === 1073741824
+                        onClicked: root.runAction(["set-data-cap", "1073741824"])
                       }
                       SelectableChip {
-                        label: "Google"
-                        active: root.dnsCurrent.indexOf("Google") !== -1
-                        onClicked: root.runAction(["set-dns", "Google"])
+                        label: "5 GB"
+                        active: root.dataCapBytes === 5368709120
+                        onClicked: root.runAction(["set-data-cap", "5368709120"])
                       }
                       SelectableChip {
-                        label: "Mullvad"
-                        active: root.dnsCurrent.indexOf("Mullvad") !== -1
-                        onClicked: root.runAction(["set-dns", "Mullvad"])
+                        label: "10 GB"
+                        active: root.dataCapBytes === 10737418240
+                        onClicked: root.runAction(["set-data-cap", "10737418240"])
                       }
-                      SelectableChip {
-                        label: "Custom"
-                        active: root.dnsCurrent.indexOf("Custom") !== -1
-                        onClicked: root.runAction(["set-dns", "Custom"])
+                      BoundedTextField {
+                        id: customCapField
+                        width: Style.space(52)
+                        digitsOnly: true
+                        maxLength: 4
+                        placeholderText: root.dataCapBytes > 0
+                          && root.dataCapBytes !== 1073741824
+                          && root.dataCapBytes !== 5368709120
+                          && root.dataCapBytes !== 10737418240
+                          ? Model.formatCapBytes(root.dataCapBytes)
+                          : strings.t("network.cap.customPlaceholder")
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        foreground: root.foreground
+                        scriptDir: root.scriptDir
+                        onTextChanged: root.customCapGb = text
+                        onAccepted: {
+                          var gb = parseInt(text, 10)
+                          if (gb > 0) {
+                            root.runAction(["set-data-cap", String(gb * 1073741824)])
+                            text = ""
+                          }
+                        }
                       }
                     }
                   }
@@ -1435,177 +1840,274 @@ Panel {
           Loader {
             id: tailnetTabLoader
             width: parent.width
-            active: root.currentTab === "tailnet" || item !== null
-            visible: root.currentTab === "tailnet"
+            active: root.showTailnetTab && (root.currentTab === "tailnet" || item !== null)
+            visible: root.showTailnetTab && root.currentTab === "tailnet"
             sourceComponent: Column {
               width: tailnetTabLoader.width
               spacing: Style.space(10)
 
-            // Tailscale Status Card (Self Device)
-            BorderSurface {
-              width: parent.width
-              implicitHeight: selfCol.implicitHeight + Style.space(20)
-              color: Style.normalFillFor(root.foreground, Commons.Color.accent)
-              radius: Style.cornerRadius
-              borderSpec: Border.controlSpec("normal", root.foreground, Commons.Color.accent)
+              // Tailscale Status Card (Self Device)
+              BorderSurface {
+                width: parent.width
+                implicitHeight: selfCol.implicitHeight + Style.space(20)
+                color: Style.normalFillFor(root.foreground, Commons.Color.accent)
+                radius: Style.cornerRadius
+                borderSpec: Border.controlSpec("normal", root.foreground, Commons.Color.accent)
 
-              Item {
-                id: selfCol
-                anchors.fill: parent
-                anchors.margins: Style.space(10)
-                implicitHeight: Math.max(selfLeftRow.implicitHeight, selfActionRow.implicitHeight)
+                Item {
+                  id: selfCol
+                  anchors.fill: parent
+                  anchors.margins: Style.space(10)
+                  implicitHeight: Math.max(selfLeftRow.implicitHeight, selfActionRow.implicitHeight)
 
-                Row {
-                  id: selfLeftRow
-                  anchors.left: parent.left
-                  anchors.right: selfActionRow.left
-                  anchors.rightMargin: Style.space(8)
-                  anchors.verticalCenter: parent.verticalCenter
-                  spacing: Style.space(8)
-
-                  Text {
-                    text: Model.osIcon(root.selfOS)
-                    textFormat: Text.PlainText
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.title
-                    color: root.tailscaleUp ? Commons.Color.accent : root.dimColor
+                  Row {
+                    id: selfLeftRow
+                    anchors.left: parent.left
+                    anchors.right: selfActionRow.left
+                    anchors.rightMargin: Style.space(8)
                     anchors.verticalCenter: parent.verticalCenter
-                  }
-
-                  Column {
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Style.space(1)
-
-                    Row {
-                      spacing: Style.space(6)
-                      Text {
-                        text: strings.t("tailnet.thisDevice").arg(root.selfHost)
-                        textFormat: Text.PlainText
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.body
-                        font.bold: true
-                        color: root.foreground
-                      }
-                      Rectangle {
-                        width: Style.space(7)
-                        height: Style.space(7)
-                        radius: width / 2
-                        color: root.tailscaleUp ? Commons.Color.accent : root.dimColor
-                        anchors.verticalCenter: parent.verticalCenter
-                      }
-                    }
+                    spacing: Style.space(8)
 
                     Text {
-                      text: root.selfIp !== "" ? root.selfIp : strings.t("tailnet.notConnected")
+                      text: Model.osIcon(root.selfOS)
                       textFormat: Text.PlainText
                       font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
-                      color: root.dimColor
+                      font.pixelSize: Style.font.title
+                      color: root.tsNeedsLogin
+                        ? Commons.Color.urgent
+                        : (root.tailscaleUp ? Commons.Color.accent : root.dimColor)
+                      anchors.verticalCenter: parent.verticalCenter
                     }
 
-                    Row {
-                      visible: (root.exitNodeHost !== "" || root.exitNodeIp !== "")
-                      spacing: Style.space(6)
+                    Column {
+                      anchors.verticalCenter: parent.verticalCenter
+                      spacing: Style.space(1)
+
+                      Row {
+                        spacing: Style.space(6)
+                        Text {
+                          text: strings.t("tailnet.thisDevice").arg(root.selfHost)
+                          textFormat: Text.PlainText
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.body
+                          font.bold: true
+                          color: root.foreground
+                        }
+                        Rectangle {
+                          width: Style.space(7)
+                          height: Style.space(7)
+                          radius: width / 2
+                          color: root.tsNeedsLogin
+                            ? Commons.Color.urgent
+                            : (root.tailscaleUp ? Commons.Color.accent : root.dimColor)
+                          anchors.verticalCenter: parent.verticalCenter
+                        }
+                      }
 
                       Text {
-                        text: strings.t("tailnet.exitNodeLabel").arg(
-                          root.exitNodeHost !== ""
-                            ? (root.exitNodeIp !== "" ? root.exitNodeHost + " (" + root.exitNodeIp + ")" : root.exitNodeHost)
-                            : root.exitNodeIp
-                        )
+                        text: root.tsNeedsLogin
+                          ? strings.t("tailnet.needsLogin")
+                          : (root.selfIp !== "" ? root.selfIp : strings.t("tailnet.notConnected"))
                         textFormat: Text.PlainText
                         font.family: root.fontFamily
                         font.pixelSize: Style.font.caption
-                        font.bold: true
-                        color: Commons.Color.accent
-                        anchors.verticalCenter: parent.verticalCenter
-                        elide: Text.ElideRight
-                        width: Math.min(implicitWidth, Style.space(240))
+                        color: root.tsNeedsLogin ? Commons.Color.urgent : root.dimColor
                       }
 
-                      PanelActionButton {
-                        iconText: "󰅙"
-                        tooltipText: strings.t("tailnet.disconnectExitNode")
-                        foreground: root.foreground
-                        fontFamily: root.fontFamily
-                        anchors.verticalCenter: parent.verticalCenter
-                        onClicked: root.runAction(["clear-exit-node"])
+                      Row {
+                        visible: (root.exitNodeHost !== "" || root.exitNodeIp !== "")
+                        spacing: Style.space(6)
+
+                        Text {
+                          text: strings.t("tailnet.exitNodeLabel").arg(
+                            root.exitNodeHost !== ""
+                              ? (root.exitNodeIp !== "" ? root.exitNodeHost + " (" + root.exitNodeIp + ")" : root.exitNodeHost)
+                              : root.exitNodeIp
+                          )
+                          textFormat: Text.PlainText
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.caption
+                          font.bold: true
+                          color: Commons.Color.accent
+                          anchors.verticalCenter: parent.verticalCenter
+                          elide: Text.ElideRight
+                          width: Math.min(implicitWidth, Style.space(240))
+                        }
+
+                        PanelActionButton {
+                          iconText: "󰅙"
+                          tooltipText: strings.t("tailnet.disconnectExitNode")
+                          foreground: root.foreground
+                          fontFamily: root.fontFamily
+                          anchors.verticalCenter: parent.verticalCenter
+                          onClicked: root.runAction(["clear-exit-node"])
+                        }
                       }
                     }
                   }
+
+                  Row {
+                    id: selfActionRow
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: Style.space(6)
+
+                    Button {
+                      visible: root.tsNeedsLogin
+                      text: strings.t("tailnet.signIn")
+                      fontSize: Style.font.caption
+                      foreground: Commons.Color.urgent
+                      fontFamily: root.fontFamily
+                      bordered: true
+                      anchors.verticalCenter: parent.verticalCenter
+                      onClicked: root.runAction(["ts-login", root.tsAuthUrl])
+                    }
+
+                    PanelActionButton {
+                      visible: root.tailscaleUp
+                      iconText: "󰇚"
+                      tooltipText: strings.t("tailnet.receiveFiles")
+                      foreground: root.foreground
+                      fontFamily: root.fontFamily
+                      anchors.verticalCenter: parent.verticalCenter
+                      onClicked: root.runAction(["ts-receive"])
+                    }
+
+                    PanelActionButton {
+                      id: selfActionBtn
+                      visible: root.selfIp !== ""
+                      iconText: "󰆏"
+                      tooltipText: strings.t("tailnet.copySelfIp")
+                      foreground: root.foreground
+                      fontFamily: root.fontFamily
+                      anchors.verticalCenter: parent.verticalCenter
+                      onClicked: root.copyToClipboard(root.selfIp, "Tailscale IP")
+                    }
+
+                    ToggleSwitch {
+                      checked: root.tailscaleUp
+                      anchors.verticalCenter: parent.verticalCenter
+                      onToggled: root.runAction([root.tailscaleUp ? "ts-down" : "ts-up"])
+                    }
+                  }
+                }
+              }
+
+              // Multi-account switcher (shown when >1 profile exists)
+              Row {
+                visible: root.tsAccounts.length > 1
+                width: parent.width
+                spacing: Style.space(6)
+
+                Text {
+                  text: strings.t("tailnet.profiles")
+                  textFormat: Text.PlainText
+                  color: Commons.Color.accent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  anchors.verticalCenter: parent.verticalCenter
                 }
 
-                Row {
-                  id: selfActionRow
+                Flow {
+                  width: parent.width - Style.space(70)
+                  spacing: Style.space(4)
+                  Repeater {
+                    model: root.tsAccounts
+                    SelectableChip {
+                      required property var modelData
+                      label: modelData.label
+                      active: !!modelData.selected
+                      onClicked: if (!modelData.selected) root.runAction(["ts-switch", modelData.id])
+                    }
+                  }
+                }
+              }
+
+              // Machines Header
+              Item {
+                width: parent.width
+                implicitHeight: Math.max(peersHeaderLabel.implicitHeight, adminBtn.implicitHeight)
+
+                Text {
+                  id: peersHeaderLabel
+                  text: strings.t("tailnet.peersTitle").arg(Commons.I18n.formatNumber(root.filteredPeers.length))
+                  textFormat: Text.PlainText
+                  color: Commons.Color.accent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  anchors.left: parent.left
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+
+                PanelActionButton {
+                  id: adminBtn
+                  iconText: "󰏌"
+                  tooltipText: strings.t("tailnet.openAdmin")
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
                   anchors.right: parent.right
                   anchors.verticalCenter: parent.verticalCenter
-                  spacing: Style.space(6)
-
-                  PanelActionButton {
-                    id: selfActionBtn
-                    visible: root.selfIp !== ""
-                    iconText: "󰆏"
-                    tooltipText: strings.t("tailnet.copySelfIp")
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                    anchors.verticalCenter: parent.verticalCenter
-                    onClicked: root.copyToClipboard(root.selfIp, "Tailscale IP")
-                  }
-
-                  ToggleSwitch {
-                    checked: root.tailscaleUp
-                    anchors.verticalCenter: parent.verticalCenter
-                    onToggled: root.runAction([root.tailscaleUp ? "ts-down" : "ts-up"])
-                  }
+                  onClicked: Quickshell.execDetached(["xdg-open", "https://login.tailscale.com/admin/machines"])
                 }
               }
-            }
 
-            // Machines Header
-            Item {
-              width: parent.width
-              implicitHeight: Math.max(peersHeaderLabel.implicitHeight, adminBtn.implicitHeight)
-
-              Text {
-                id: peersHeaderLabel
-                text: strings.t("tailnet.peersTitle").arg(Commons.I18n.formatNumber(root.peers.length))
-                textFormat: Text.PlainText
-                color: Commons.Color.accent
+              // Peer Search Filter
+              BoundedTextField {
+                visible: root.peers.length > 4 || root.peerQuery !== ""
+                width: parent.width
+                placeholderText: strings.t("tailnet.searchPeers")
+                maxLength: 64
+                text: root.peerQuery
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-                anchors.left: parent.left
-                anchors.verticalCenter: parent.verticalCenter
-              }
-
-              PanelActionButton {
-                id: adminBtn
-                iconText: "󰏌"
-                tooltipText: strings.t("tailnet.openAdmin")
+                font.pixelSize: Style.font.bodySmall
                 foreground: root.foreground
-                fontFamily: root.fontFamily
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                onClicked: Quickshell.execDetached(["xdg-open", "https://login.tailscale.com/admin/machines"])
+                scriptDir: root.scriptDir
+                onTextChanged: if (text !== root.peerQuery) root.peerQuery = text
+                Keys.onEscapePressed: {
+                  if (text !== "") { text = ""; root.peerQuery = "" }
+                  else keyCatcher.forceActiveFocus()
+                }
               }
-            }
 
-            // Peer List
-            Column {
-              width: parent.width
-              spacing: Style.space(6)
-              visible: root.peers.length > 0
+              // Virtualized Peer List
+              ListView {
+                id: peerListView
+                width: parent.width
+                readonly property real maxListHeight: Style.space(290)
+                height: Math.min(contentHeight, maxListHeight)
+                implicitHeight: height
+                visible: root.filteredPeers.length > 0
+                clip: true
+                reuseItems: true
+                spacing: Style.space(6)
+                boundsBehavior: Flickable.StopAtBounds
+                interactive: contentHeight > height
+                ScrollBar.vertical: ScrollBar { policy: peerListView.contentHeight > peerListView.height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff }
+                model: root.filteredPeers
+                currentIndex: root.currentTab === "tailnet" ? root.navIndex : -1
+                onCurrentIndexChanged: if (currentIndex >= 0) positionViewAtIndex(currentIndex, ListView.Contain)
 
-              Repeater {
-                model: root.peers
-
-                BorderSurface {
+                delegate: BorderSurface {
                   id: peerSurface
-                  width: parent.width
+                  required property var modelData
+                  required property int index
+                  readonly property bool hasCursor: root.currentTab === "tailnet" && root.navIndex === index
+                  readonly property string peerTarget: modelData.dnsName || modelData.ip || modelData.host
+                  readonly property bool isDesktop: Model.isDesktopOs(modelData.os)
+                  width: peerListView.width
                   implicitHeight: peerRow.implicitHeight + Style.space(16)
-                  color: Style.normalFillFor(root.foreground, Commons.Color.accent)
+                  height: implicitHeight
+                  color: hasCursor
+                    ? Style.selectedFillFor(root.foreground, Commons.Color.accent)
+                    : Style.normalFillFor(root.foreground, Commons.Color.accent)
                   radius: Style.cornerRadius
-                  borderSpec: Border.controlSpec(peerDropArea.containsDrag ? "hover-cursor" : "normal", root.foreground, Commons.Color.accent)
+                  borderSpec: Border.controlSpec(
+                    peerDropArea.containsDrag ? "hover-cursor" : (hasCursor ? "focus" : "normal"),
+                    root.foreground,
+                    Commons.Color.accent
+                  )
 
                   Rectangle {
                     anchors.fill: parent
@@ -1620,12 +2122,12 @@ Panel {
                     anchors.fill: parent
                     keys: ["text/uri-list"]
                     onEntered: function(drag) {
-                      if (drag.hasUrls && modelData.online) drag.accept(Qt.CopyAction)
+                      if (drag.hasUrls && peerSurface.modelData.online) drag.accept(Qt.CopyAction)
                     }
                     onDropped: function(drop) {
                       var paths = root.extractDropPaths(drop)
-                      if (paths.length > 0 && modelData.online) {
-                        root.sendPeerFile(modelData, paths)
+                      if (paths.length > 0 && peerSurface.modelData.online) {
+                        root.sendPeerFile(peerSurface.modelData, paths)
                         drop.accept(Qt.CopyAction)
                       }
                     }
@@ -1646,11 +2148,11 @@ Panel {
                       spacing: Style.space(8)
 
                       Text {
-                        text: Model.osIcon(modelData.os)
+                        text: Model.osIcon(peerSurface.modelData.os)
                         textFormat: Text.PlainText
                         font.family: root.fontFamily
                         font.pixelSize: Style.font.title
-                        color: modelData.online ? Commons.Color.accent : root.dimColor
+                        color: peerSurface.modelData.online ? Commons.Color.accent : root.dimColor
                         anchors.verticalCenter: parent.verticalCenter
                       }
 
@@ -1661,7 +2163,7 @@ Panel {
                         Row {
                           spacing: Style.space(5)
                           Text {
-                            text: modelData.host
+                            text: peerSurface.modelData.host
                             textFormat: Text.PlainText
                             color: root.foreground
                             font.family: root.fontFamily
@@ -1669,20 +2171,19 @@ Panel {
                             font.bold: true
                             anchors.verticalCenter: parent.verticalCenter
                             elide: Text.ElideRight
-                            width: Math.min(implicitWidth, Style.space(160))
+                            width: Math.min(implicitWidth, Style.space(135))
                           }
                           Rectangle {
                             width: Style.space(6)
                             height: Style.space(6)
                             radius: width / 2
-                            color: modelData.online ? Commons.Color.accent : root.dimColor
+                            color: peerSurface.modelData.online ? Commons.Color.accent : root.dimColor
                             anchors.verticalCenter: parent.verticalCenter
                           }
 
                           // Active Exit Node Tag
                           BorderSurface {
-                            id: activeExitTag
-                            visible: !!modelData.exitNode
+                            visible: !!peerSurface.modelData.exitNode
                             implicitHeight: Style.space(18)
                             implicitWidth: activeExitTagRow.implicitWidth + Style.space(10)
                             radius: Style.cornerRadius
@@ -1732,8 +2233,7 @@ Panel {
 
                           // Available Exit Node Tag
                           BorderSurface {
-                            id: availExitTag
-                            visible: !!modelData.exitNodeOption && !modelData.exitNode
+                            visible: !!peerSurface.modelData.exitNodeOption && !peerSurface.modelData.exitNode
                             implicitHeight: Style.space(18)
                             implicitWidth: availExitText.implicitWidth + Style.space(10)
                             radius: Style.cornerRadius
@@ -1757,7 +2257,7 @@ Panel {
                               anchors.fill: parent
                               cursorShape: Qt.PointingHandCursor
                               hoverEnabled: true
-                              onClicked: root.runAction(["set-exit-node", modelData.dnsName || modelData.ip || modelData.host])
+                              onClicked: root.runAction(["set-exit-node", peerSurface.peerTarget])
                             }
 
                             PanelToolTip {
@@ -1769,7 +2269,7 @@ Panel {
                         }
 
                         Text {
-                          text: modelData.ip !== "" ? modelData.ip : strings.t("common.offline")
+                          text: peerSurface.modelData.ip !== "" ? peerSurface.modelData.ip : strings.t("common.offline")
                           textFormat: Text.PlainText
                           color: root.dimColor
                           font.family: root.fontFamily
@@ -1782,7 +2282,25 @@ Panel {
                       id: peerActionRow
                       anchors.right: parent.right
                       anchors.verticalCenter: parent.verticalCenter
-                      spacing: Style.space(4)
+                      spacing: Style.space(3)
+
+                      PanelActionButton {
+                        visible: peerSurface.modelData.online && peerSurface.isDesktop
+                        iconText: "󰉋"
+                        tooltipText: strings.t("tailnet.sftpPeer")
+                        foreground: root.foreground
+                        fontFamily: root.fontFamily
+                        onClicked: root.runAction(["ts-sftp", peerSurface.peerTarget])
+                      }
+
+                      PanelActionButton {
+                        visible: peerSurface.modelData.online && peerSurface.isDesktop
+                        iconText: "󰆍"
+                        tooltipText: strings.t("tailnet.sshPeer")
+                        foreground: root.foreground
+                        fontFamily: root.fontFamily
+                        onClicked: root.runAction(["ts-ssh", peerSurface.peerTarget])
+                      }
 
                       PanelActionButton {
                         id: copyBtn
@@ -1790,7 +2308,7 @@ Panel {
                         tooltipText: strings.t("tailnet.copyDetails")
                         foreground: root.foreground
                         fontFamily: root.fontFamily
-                        onClicked: sharedCopyPopup.openFor(copyBtn, modelData)
+                        onClicked: sharedCopyPopup.openFor(copyBtn, peerSurface.modelData)
                       }
 
                       PanelActionButton {
@@ -1798,26 +2316,144 @@ Panel {
                         tooltipText: strings.t("tailnet.sendFiles")
                         foreground: root.foreground
                         fontFamily: root.fontFamily
-                        enabled: modelData.online
-                        onClicked: root.sendPeerFile(modelData)
+                        enabled: peerSurface.modelData.online
+                        onClicked: root.sendPeerFile(peerSurface.modelData)
+                      }
+                    }
+                  }
+                }
+              }
+
+              Text {
+                visible: root.filteredPeers.length === 0
+                text: root.peers.length > 0
+                  ? strings.t("tailnet.emptySearch")
+                  : (root.tailscaleUp ? strings.t("tailnet.emptyConnected") : strings.t("tailnet.emptyDisconnected"))
+                textFormat: Text.PlainText
+                color: root.dimColor
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                width: parent.width
+                wrapMode: Text.WordWrap
+              }
+
+              // Mullvad Exit Node Picker (only shown when Mullvad nodes exist on tailnet)
+              Column {
+                visible: root.mullvadNodes.length > 0
+                width: parent.width
+                spacing: Style.space(6)
+
+                PanelSeparator { width: parent.width }
+
+                Item {
+                  width: parent.width
+                  implicitHeight: Math.max(mullvadHeader.implicitHeight, mullvadToggleChip.implicitHeight)
+
+                  Text {
+                    id: mullvadHeader
+                    text: strings.t("tailnet.mullvadTitle").arg(Commons.I18n.formatNumber(root.mullvadNodes.length))
+                    textFormat: Text.PlainText
+                    color: Commons.Color.accent
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+
+                  SelectableChip {
+                    id: mullvadToggleChip
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    label: root.mullvadOpen ? strings.t("tailnet.mullvadHide") : strings.t("tailnet.mullvadShow")
+                    active: root.mullvadOpen
+                    onClicked: root.mullvadOpen = !root.mullvadOpen
+                  }
+                }
+
+                Loader {
+                  width: parent.width
+                  active: root.mullvadOpen
+                  visible: active
+                  sourceComponent: Column {
+                    width: parent ? parent.width : 0
+                    spacing: Style.space(6)
+
+                    BoundedTextField {
+                      width: parent.width
+                      placeholderText: strings.t("tailnet.mullvadSearch")
+                      maxLength: 64
+                      text: root.mullvadQuery
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.bodySmall
+                      foreground: root.foreground
+                      scriptDir: root.scriptDir
+                      onTextChanged: if (text !== root.mullvadQuery) root.mullvadQuery = text
+                    }
+
+                    ListView {
+                      width: parent.width
+                      height: Math.min(contentHeight, Style.space(160))
+                      implicitHeight: height
+                      clip: true
+                      reuseItems: true
+                      spacing: Style.space(4)
+                      model: root.filteredMullvad
+
+                      delegate: BorderSurface {
+                        id: mullvadRow
+                        required property var modelData
+                        width: parent ? parent.width : 0
+                        implicitHeight: Style.space(32)
+                        height: implicitHeight
+                        radius: Style.cornerRadius
+                        color: modelData.active
+                          ? Style.selectedFillFor(root.foreground, Commons.Color.accent)
+                          : Style.normalFillFor(root.foreground, Commons.Color.accent)
+                        borderSpec: Border.controlSpec(modelData.active ? "selected" : "normal", root.foreground, Commons.Color.accent)
+
+                        Row {
+                          anchors.left: parent.left
+                          anchors.right: parent.right
+                          anchors.margins: Style.space(8)
+                          anchors.verticalCenter: parent.verticalCenter
+                          spacing: Style.space(8)
+
+                          Text {
+                            text: "󰖂"
+                            textFormat: Text.PlainText
+                            color: mullvadRow.modelData.active ? Commons.Color.accent : root.dimColor
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.font.body
+                            anchors.verticalCenter: parent.verticalCenter
+                          }
+                          Text {
+                            text: mullvadRow.modelData.label
+                            textFormat: Text.PlainText
+                            color: root.foreground
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.font.bodySmall
+                            font.bold: mullvadRow.modelData.active
+                            elide: Text.ElideRight
+                            width: parent.width - Style.space(30)
+                            anchors.verticalCenter: parent.verticalCenter
+                          }
+                        }
+
+                        MouseArea {
+                          anchors.fill: parent
+                          cursorShape: Qt.PointingHandCursor
+                          onClicked: {
+                            if (mullvadRow.modelData.active) root.runAction(["clear-exit-node"])
+                            else root.runAction(["set-exit-node", mullvadRow.modelData.dnsName])
+                          }
+                        }
                       }
                     }
                   }
                 }
               }
             }
-
-            Text {
-              visible: root.peers.length === 0
-              text: root.tailscaleUp ? strings.t("tailnet.emptyConnected") : strings.t("tailnet.emptyDisconnected")
-              textFormat: Text.PlainText
-              color: root.dimColor
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
-              width: parent.width
-              wrapMode: Text.WordWrap
-            }
-          }
           }
 
           // ==========================================
@@ -1826,284 +2462,376 @@ Panel {
           Loader {
             id: firewallTabLoader
             width: parent.width
-            active: root.currentTab === "firewall" || item !== null
-            visible: root.currentTab === "firewall"
+            active: root.showFirewallTab && (root.currentTab === "firewall" || item !== null)
+            visible: root.showFirewallTab && root.currentTab === "firewall"
             sourceComponent: Column {
               width: firewallTabLoader.width
               spacing: Style.space(10)
 
-            // Master Firewall Status Card
-            BorderSurface {
-              width: parent.width
-              implicitHeight: fwMasterCol.implicitHeight + Style.space(20)
-              color: Style.normalFillFor(root.foreground, Commons.Color.accent)
-              radius: Style.cornerRadius
-              borderSpec: Border.controlSpec("normal", root.foreground, Commons.Color.accent)
+              // Master Firewall Status Card
+              BorderSurface {
+                width: parent.width
+                implicitHeight: fwMasterCol.implicitHeight + Style.space(20)
+                color: Style.normalFillFor(root.foreground, Commons.Color.accent)
+                radius: Style.cornerRadius
+                borderSpec: Border.controlSpec("normal", root.foreground, Commons.Color.accent)
 
-              Item {
-                id: fwMasterCol
-                anchors.fill: parent
-                anchors.margins: Style.space(10)
-                implicitHeight: Math.max(fwLeftRow.implicitHeight, fwActionRow.implicitHeight)
+                Item {
+                  id: fwMasterCol
+                  anchors.fill: parent
+                  anchors.margins: Style.space(10)
+                  implicitHeight: Math.max(fwLeftRow.implicitHeight, fwActionRow.implicitHeight)
 
-                Row {
-                  id: fwLeftRow
-                  anchors.left: parent.left
-                  anchors.right: fwActionRow.left
-                  anchors.rightMargin: Style.space(8)
-                  anchors.verticalCenter: parent.verticalCenter
-                  spacing: Style.space(8)
-
-                  Text {
-                    text: root.fwActive ? "󰕥" : "󰦞"
-                    textFormat: Text.PlainText
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.title
-                    color: root.fwActive ? Commons.Color.accent : root.dimColor
+                  Row {
+                    id: fwLeftRow
+                    anchors.left: parent.left
+                    anchors.right: fwActionRow.left
+                    anchors.rightMargin: Style.space(8)
                     anchors.verticalCenter: parent.verticalCenter
-                  }
-
-                  Column {
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Style.space(1)
+                    spacing: Style.space(8)
 
                     Text {
-                      text: root.fwActive ? strings.t("firewall.active") : strings.t("firewall.inactive")
+                      text: root.fwActive ? "󰕥" : "󰦞"
                       textFormat: Text.PlainText
                       font.family: root.fontFamily
-                      font.pixelSize: Style.font.body
-                      font.bold: true
-                      color: root.fwActive ? Commons.Color.accent : root.foreground
-                    }
-
-                    Text {
-                      text: strings.tn("firewall.rulesSummary", root.fwRules).arg(Commons.I18n.formatNumber(root.fwRules))
-                      textFormat: Text.PlainText
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
-                      color: root.dimColor
-                    }
-                  }
-                }
-
-                Row {
-                  id: fwActionRow
-                  anchors.right: parent.right
-                  anchors.verticalCenter: parent.verticalCenter
-                  spacing: Style.space(6)
-
-                  PanelActionButton {
-                    iconText: "󰒃"
-                    tooltipText: strings.t("firewall.viewRules")
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                    anchors.verticalCenter: parent.verticalCenter
-                    onClicked: root.runAction(["fw-status"])
-                  }
-
-                  ToggleSwitch {
-                    checked: root.fwActive
-                    anchors.verticalCenter: parent.verticalCenter
-                    onToggled: root.runAction([root.fwActive ? "fw-disable" : "fw-enable"])
-                  }
-                }
-              }
-            }
-
-            // Open Ports / Rules List Header
-            Text {
-              text: strings.t("firewall.rulesTitle").arg(Commons.I18n.formatNumber(root.fwRuleList.length))
-              textFormat: Text.PlainText
-              color: Commons.Color.accent
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              font.bold: true
-            }
-
-            // Rules List
-            Column {
-              width: parent.width
-              spacing: Style.space(4)
-              visible: root.fwRuleList.length > 0
-
-              Repeater {
-                model: root.fwRuleList
-
-                BorderSurface {
-                  width: parent.width
-                  implicitHeight: ruleRow.implicitHeight + Style.space(12)
-                  color: Style.normalFillFor(root.foreground, Commons.Color.accent)
-                  radius: Style.cornerRadius
-                  borderSpec: Border.controlSpec("normal", root.foreground, Commons.Color.accent)
-
-                  Item {
-                    id: ruleRow
-                    anchors.fill: parent
-                    anchors.margins: Style.space(6)
-                    implicitHeight: Math.max(ruleLeftRow.implicitHeight, ruleDeleteBtn.implicitHeight)
-
-                    Row {
-                      id: ruleLeftRow
-                      anchors.left: parent.left
-                      anchors.right: ruleDeleteBtn.left
-                      anchors.rightMargin: Style.space(8)
+                      font.pixelSize: Style.font.title
+                      color: root.fwActive ? Commons.Color.accent : root.dimColor
                       anchors.verticalCenter: parent.verticalCenter
-                      spacing: Style.space(8)
+                    }
+
+                    Column {
+                      anchors.verticalCenter: parent.verticalCenter
+                      spacing: Style.space(1)
 
                       Text {
-                        text: "󰄬"
+                        text: root.fwActive ? strings.t("firewall.active") : strings.t("firewall.inactive")
                         textFormat: Text.PlainText
                         font.family: root.fontFamily
                         font.pixelSize: Style.font.body
-                        color: Commons.Color.accent
-                        anchors.verticalCenter: parent.verticalCenter
+                        font.bold: true
+                        color: root.fwActive ? Commons.Color.accent : root.foreground
                       }
 
-                      Column {
-                        anchors.verticalCenter: parent.verticalCenter
-                        spacing: Style.space(1)
-
-                        Text {
-                          text: strings.t("firewall.portHeader").arg(modelData.port).arg(modelData.proto)
-                          textFormat: Text.PlainText
-                          color: root.foreground
-                          font.family: root.fontFamily
-                          font.pixelSize: Style.font.bodySmall
-                          font.bold: true
-                        }
-
-                        Text {
-                          text: (modelData.comment !== "" ? modelData.comment + " · " : "") + strings.t("firewall.fromSource").arg(modelData.src === "Anywhere" ? strings.t("firewall.anywhere") : modelData.src)
-                          textFormat: Text.PlainText
-                          color: root.dimColor
-                          font.family: root.fontFamily
-                          font.pixelSize: Style.font.caption
-                        }
+                      Text {
+                        text: strings.tn("firewall.rulesSummary", root.fwRules).arg(Commons.I18n.formatNumber(root.fwRules))
+                          + (root.fwDefaultPolicy !== "" ? " · " + strings.t("firewall.policy").arg(root.fwDefaultPolicy.toUpperCase()) : "")
+                        textFormat: Text.PlainText
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        color: root.dimColor
                       }
                     }
+                  }
+
+                  Row {
+                    id: fwActionRow
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: Style.space(6)
 
                     PanelActionButton {
-                      id: ruleDeleteBtn
-                      iconText: "󰩺"
-                      tooltipText: strings.t("firewall.deleteRule")
+                      iconText: "󰒃"
+                      tooltipText: strings.t("firewall.viewRules")
                       foreground: root.foreground
-                      hoverColor: Commons.Color.urgent
                       fontFamily: root.fontFamily
-                      anchors.right: parent.right
                       anchors.verticalCenter: parent.verticalCenter
-                      onClicked: root.runAction(["fw-close", modelData.port, modelData.proto.toLowerCase()])
+                      onClicked: root.runAction(["fw-status"])
+                    }
+
+                    ToggleSwitch {
+                      checked: root.fwActive
+                      anchors.verticalCenter: parent.verticalCenter
+                      onToggled: root.runAction([root.fwActive ? "fw-disable" : "fw-enable"])
                     }
                   }
                 }
               }
-            }
 
-            Text {
-              visible: root.fwRuleList.length === 0
-              text: strings.t("firewall.emptyRules")
-              textFormat: Text.PlainText
-              color: root.dimColor
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
-            }
+              // Open Ports / Rules List Header
+              Text {
+                text: strings.t("firewall.rulesTitle").arg(Commons.I18n.formatNumber(root.fwRuleList.length))
+                textFormat: Text.PlainText
+                color: Commons.Color.accent
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
 
-            PanelSeparator {}
+              // Rules List
+              Column {
+                width: parent.width
+                spacing: Style.space(4)
+                visible: root.fwRuleList.length > 0
 
-            // Add / Open Port Controls
-            Text {
-              text: strings.t("firewall.openPortTitle")
-              textFormat: Text.PlainText
-              color: Commons.Color.accent
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              font.bold: true
-            }
+                Repeater {
+                  model: root.fwRuleList
 
-            Row {
-              width: parent.width
-              spacing: Style.space(6)
+                  BorderSurface {
+                    required property var modelData
+                    required property int index
+                    readonly property bool hasCursor: root.currentTab === "firewall" && root.navIndex === index
+                    width: parent.width
+                    implicitHeight: ruleRow.implicitHeight + Style.space(12)
+                    color: hasCursor
+                      ? Style.selectedFillFor(root.foreground, Commons.Color.accent)
+                      : Style.normalFillFor(root.foreground, Commons.Color.accent)
+                    radius: Style.cornerRadius
+                    borderSpec: Border.controlSpec(hasCursor ? "focus" : "normal", root.foreground, Commons.Color.accent)
 
-              BoundedTextField {
-                id: newPortField
-                width: parent.width * 0.45
-                placeholderText: strings.t("firewall.portPlaceholder")
-                digitsOnly: true
-                maxLength: 5
-                onTextChanged: root.fwNewPort = text
-                onAccepted: {
-                  var p = parseInt(root.fwNewPort, 10)
-                  if (p >= 1 && p <= 65535) {
-                    root.runAction(["fw-open", root.fwNewPort, root.fwNewProto])
-                    root.fwNewPort = ""
+                    Item {
+                      id: ruleRow
+                      anchors.fill: parent
+                      anchors.margins: Style.space(6)
+                      implicitHeight: Math.max(ruleLeftRow.implicitHeight, ruleDeleteBtn.implicitHeight)
+
+                      Row {
+                        id: ruleLeftRow
+                        anchors.left: parent.left
+                        anchors.right: ruleDeleteBtn.left
+                        anchors.rightMargin: Style.space(8)
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: Style.space(8)
+
+                        Text {
+                          text: modelData.action === "LIMIT" ? "󰔟" : "󰄬"
+                          textFormat: Text.PlainText
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.body
+                          color: Commons.Color.accent
+                          anchors.verticalCenter: parent.verticalCenter
+                        }
+
+                        Column {
+                          anchors.verticalCenter: parent.verticalCenter
+                          spacing: Style.space(1)
+
+                          Row {
+                            spacing: Style.space(6)
+                            Text {
+                              text: strings.t("firewall.portHeader").arg(modelData.port).arg(modelData.proto)
+                              textFormat: Text.PlainText
+                              color: root.foreground
+                              font.family: root.fontFamily
+                              font.pixelSize: Style.font.bodySmall
+                              font.bold: true
+                              anchors.verticalCenter: parent.verticalCenter
+                            }
+                            Text {
+                              visible: modelData.action !== ""
+                              text: modelData.action
+                              textFormat: Text.PlainText
+                              color: Commons.Color.accent
+                              font.family: root.fontFamily
+                              font.pixelSize: Style.font.caption
+                              font.bold: true
+                              anchors.verticalCenter: parent.verticalCenter
+                            }
+                          }
+
+                          Text {
+                            text: (modelData.comment !== "" ? modelData.comment + " · " : "") + strings.t("firewall.fromSource").arg(modelData.src === "Anywhere" ? strings.t("firewall.anywhere") : modelData.src)
+                            textFormat: Text.PlainText
+                            color: root.dimColor
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.font.caption
+                          }
+                        }
+                      }
+
+                      PanelActionButton {
+                        id: ruleDeleteBtn
+                        iconText: "󰩺"
+                        tooltipText: strings.t("firewall.deleteRule")
+                        foreground: root.foreground
+                        hoverColor: Commons.Color.urgent
+                        fontFamily: root.fontFamily
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        onClicked: root.runAction([
+                          "fw-close",
+                          modelData.port,
+                          modelData.proto.toLowerCase(),
+                          modelData.rawSrc || "",
+                          modelData.action.toLowerCase()
+                        ])
+                      }
+                    }
                   }
                 }
-                font.family: Style.font.family
-                font.pixelSize: Style.font.bodySmall
-                foreground: root.foreground
-                scriptDir: root.scriptDir
-                activeFocusOnTab: true
+              }
 
-                Binding {
-                  target: newPortField
-                  property: "text"
-                  value: root.fwNewPort
-                }
+              Text {
+                visible: root.fwRuleList.length === 0
+                text: strings.t("firewall.emptyRules")
+                textFormat: Text.PlainText
+                color: root.dimColor
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+              }
+
+              PanelSeparator {}
+
+              // Add / Open Port Controls
+              Text {
+                text: strings.t("firewall.openPortTitle")
+                textFormat: Text.PlainText
+                color: Commons.Color.accent
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
               }
 
               Row {
+                width: parent.width
+                spacing: Style.space(6)
+
+                BoundedTextField {
+                  id: newPortField
+                  width: parent.width * 0.34
+                  placeholderText: strings.t("firewall.portPlaceholder")
+                  digitsOnly: true
+                  maxLength: 5
+                  onTextChanged: root.fwNewPort = text
+                  onAccepted: {
+                    var p = parseInt(root.fwNewPort, 10)
+                    if (p >= 1 && p <= 65535 && Model.isValidSourceCidr(root.fwNewFrom)) {
+                      root.runAction(["fw-open", root.fwNewPort, root.fwNewProto, root.fwNewFrom, root.fwNewMode, root.fwNewComment])
+                      root.fwNewPort = ""
+                      root.fwNewComment = ""
+                    }
+                  }
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.bodySmall
+                  foreground: root.foreground
+                  scriptDir: root.scriptDir
+                  activeFocusOnTab: true
+
+                  Binding {
+                    target: newPortField
+                    property: "text"
+                    value: root.fwNewPort
+                  }
+                }
+
+                Row {
+                  spacing: Style.space(4)
+                  anchors.verticalCenter: parent.verticalCenter
+
+                  SelectableChip {
+                    label: "TCP"
+                    active: root.fwNewProto === "tcp"
+                    onClicked: root.fwNewProto = "tcp"
+                  }
+
+                  SelectableChip {
+                    label: "UDP"
+                    active: root.fwNewProto === "udp"
+                    onClicked: root.fwNewProto = "udp"
+                  }
+
+                  SelectableChip {
+                    label: strings.t("firewall.mode.allow")
+                    active: root.fwNewMode === "allow"
+                    onClicked: root.fwNewMode = "allow"
+                  }
+
+                  SelectableChip {
+                    label: strings.t("firewall.mode.limit")
+                    active: root.fwNewMode === "limit"
+                    onClicked: root.fwNewMode = "limit"
+                  }
+                }
+
+                PanelActionButton {
+                  iconText: "󰐕"
+                  tooltipText: strings.t("firewall.openPortTooltip")
+                  foreground: Commons.Color.accent
+                  fontFamily: root.fontFamily
+                  enabled: {
+                    if (!/^\d+$/.test(root.fwNewPort)) return false
+                    var p = parseInt(root.fwNewPort, 10)
+                    return p >= 1 && p <= 65535 && Model.isValidSourceCidr(root.fwNewFrom)
+                  }
+                  anchors.verticalCenter: parent.verticalCenter
+                  onClicked: {
+                    root.runAction(["fw-open", root.fwNewPort, root.fwNewProto, root.fwNewFrom, root.fwNewMode, root.fwNewComment])
+                    root.fwNewPort = ""
+                    root.fwNewComment = ""
+                  }
+                }
+              }
+
+              // Optional Source CIDR & Comment Row
+              Row {
+                width: parent.width
+                spacing: Style.space(6)
+
+                SelectableChip {
+                  label: strings.t("firewall.from.any")
+                  active: root.fwNewFrom === ""
+                  anchors.verticalCenter: parent.verticalCenter
+                  onClicked: root.fwNewFrom = ""
+                }
+
+                SelectableChip {
+                  label: strings.t("firewall.from.tailnet")
+                  active: root.fwNewFrom === "100.64.0.0/10"
+                  anchors.verticalCenter: parent.verticalCenter
+                  onClicked: root.fwNewFrom = "100.64.0.0/10"
+                }
+
+                BoundedTextField {
+                  id: fwFromField
+                  width: (parent.width - Style.space(126)) * 0.52
+                  placeholderText: strings.t("firewall.fromPlaceholder")
+                  maxLength: 64
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  foreground: root.foreground
+                  scriptDir: root.scriptDir
+                  onTextChanged: if (text !== root.fwNewFrom) root.fwNewFrom = text
+                  Binding {
+                    target: fwFromField
+                    property: "text"
+                    value: root.fwNewFrom
+                  }
+                }
+
+                BoundedTextField {
+                  id: fwCommentField
+                  width: (parent.width - Style.space(126)) * 0.48
+                  placeholderText: strings.t("firewall.commentPlaceholder")
+                  maxLength: 48
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  foreground: root.foreground
+                  scriptDir: root.scriptDir
+                  onTextChanged: if (text !== root.fwNewComment) root.fwNewComment = text
+                  Binding {
+                    target: fwCommentField
+                    property: "text"
+                    value: root.fwNewComment
+                  }
+                }
+              }
+
+              // Quick Port Presets
+              Row {
+                width: parent.width
                 spacing: Style.space(4)
-                anchors.verticalCenter: parent.verticalCenter
 
-                SelectableChip {
-                  label: "TCP"
-                  active: root.fwNewProto === "tcp"
-                  onClicked: root.fwNewProto = "tcp"
-                }
-
-                SelectableChip {
-                  label: "UDP"
-                  active: root.fwNewProto === "udp"
-                  onClicked: root.fwNewProto = "udp"
-                }
-              }
-
-              Item { width: 1; height: 1 }
-
-              PanelActionButton {
-                iconText: "󰐕"
-                tooltipText: strings.t("firewall.openPortTooltip")
-                foreground: Commons.Color.accent
-                fontFamily: root.fontFamily
-                enabled: {
-                  if (!/^\d+$/.test(root.fwNewPort)) return false
-                  var p = parseInt(root.fwNewPort, 10)
-                  return p >= 1 && p <= 65535
-                }
-                anchors.verticalCenter: parent.verticalCenter
-                onClicked: {
-                  root.runAction(["fw-open", root.fwNewPort, root.fwNewProto])
-                  root.fwNewPort = ""
-                }
+                PresetPill { label: "22: SSH"; port: "22"; proto: "tcp" }
+                PresetPill { label: "80: HTTP"; port: "80"; proto: "tcp" }
+                PresetPill { label: "3000: Node"; port: "3000"; proto: "tcp" }
+                PresetPill { label: "5173: Vite"; port: "5173"; proto: "tcp" }
+                PresetPill { label: "8080: Web"; port: "8080"; proto: "tcp" }
               }
             }
-
-            // Quick Port Presets
-            Row {
-              width: parent.width
-              spacing: Style.space(4)
-
-              PresetPill { label: "22: SSH"; port: "22"; proto: "tcp" }
-              PresetPill { label: "80: HTTP"; port: "80"; proto: "tcp" }
-              PresetPill { label: "3000: Node"; port: "3000"; proto: "tcp" }
-              PresetPill { label: "5173: Vite"; port: "5173"; proto: "tcp" }
-              PresetPill { label: "8080: Web"; port: "8080"; proto: "tcp" }
-            }
-          }
           }
         }
       }
 
-      // Shared copy menu for all peer rows (avoids instantiating a Popup per row).
+      // Shared copy menu for all peer rows
       Popup {
         id: sharedCopyPopup
         parent: panelContent
@@ -2173,7 +2901,7 @@ Panel {
         }
       }
 
-      // Drop overlay: lazy-loaded only during active drags or peer selection.
+      // Drop overlay: lazy-loaded only during active drags or peer selection
       Loader {
         anchors.fill: parent
         z: 9999
@@ -2231,6 +2959,7 @@ Panel {
               Repeater {
                 model: root.peers
                 CopyChoice {
+                  required property var modelData
                   width: parent.width
                   visible: modelData.online
                   label: modelData.host + (modelData.ip ? " (" + modelData.ip + ")" : "")

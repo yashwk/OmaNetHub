@@ -3,22 +3,25 @@ export PATH="/usr/bin:/bin"
 export LC_ALL=C
 
 # Emits tab-separated status blocks for the Network Hub panel:
-#   ts\t<up 0/1>\t<peersOnline>\t<selfHost>\t<selfIp>\t<selfOS>
+#   ts\t<up 0/1>\t<peersOnline>\t<selfHost>\t<selfIp>\t<selfOS>\t<backendState>\t<authUrl>
+#   tsacct\t<id>\t<label>\t<selected 0/1>
 #   exitnode\t<host>\t<ip>\t<id>
 #   peer\t<host>\t<ip>\t<os>\t<online 0/1>\t<dnsName>\t<exitNode 0/1>\t<exitNodeOption 0/1>
+#   mullvad\t<dnsName>\t<country>\t<city>\t<active 0/1>
 #   net\t<ssid>\t<type>\t<ip>\t<signal%>\t<metered 0/1>\t<gateway>\t<wifiRadio 0/1>\t<iface>\t<freq>
 #   wifinet\t<ssid>\t<signal%>\t<security>\t<known 0/1>\t<inUse 0/1>
 #   wifsaved\t<profileName>\t<ssid>\t<active 0/1>
 #   netdiag\t<bitrate>\t<routerPingMs>\t<internetPingMs>\t<signalDbm>
 #   netband\t<current>\t<selected>\t<available>
-#   netdns\t<current>
+#   netdns\t<current>\t<region>\t<servers>
 #   data\t<sessionRx>\t<sessionTx>\t<todayRx>\t<todayTx>\t<iface>
-#   fw\t<active 0/1>\t<ruleCount>
+#   dataraw\t<rxBytes>\t<txBytes>\t<iface>
+#   datacap\t<capBytes>
+#   fw\t<active 0/1>\t<ruleCount>\t<defaultPolicy>
 #   fwrule\t<action>\t<proto>\t<port>\t<src>\t<comment>
 #
 # Pass --light for closed-panel background refreshes: emits Tailscale state
-# (for the bar icon fallback) and checks the optional vnstat daily data cap,
-# without triggering pings, Wi-Fi scans, or firewall/profile reads.
+# (for the bar icon fallback) and checks the optional vnstat daily data cap.
 
 mode="full"
 if [ "${1:-}" = "--light" ]; then
@@ -50,71 +53,77 @@ strip_delims() {
 }
 
 cap_file="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/link-data-cap"
+cap_bytes=0
+if [ -f "$cap_file" ]; then
+  raw_cap=$(head -c 32 "$cap_file" 2>/dev/null)
+  case "$raw_cap" in
+    ''|*[!0-9]*) cap_bytes=0 ;;
+    *) cap_bytes="$raw_cap" ;;
+  esac
+fi
 
 if [ "$mode" = "light" ]; then
   printf 'mode\tlight\n'
-  if command -v tailscale >/dev/null 2>&1 && timeout 3 tailscale status >/dev/null 2>&1; then
-    json=$(timeout 3 tailscale status --json 2>/dev/null | head -c 131072)
+  if command -v tailscale >/dev/null 2>&1; then
+    json=$(timeout 3 tailscale status --peers=false --json 2>/dev/null | head -c 65536)
     ts_out=$(printf '%s' "$json" | jq -r '
       (.Self // {}) as $self |
-      (if ($self.Online // false) then "1" else "0" end) as $up |
+      (.BackendState // "Unknown" | gsub("[\r\n\t]"; "")) as $bstate |
+      (if ($bstate == "Running" and ($self.Online // false)) then "1" else "0" end) as $up |
       ($self.HostName // "localhost" | gsub("[\r\n\t]"; "")) as $shost |
       ($self.TailscaleIPs[0] // "" | gsub("[\r\n\t]"; "")) as $sip |
       ($self.OS // "linux" | gsub("[\r\n\t]"; "")) as $sos |
-      ([.Peer // {} | to_entries[] | select(.value.Online == true)] | length) as $online_count |
-      "ts\t\($up)\t\($online_count)\t\($shost)\t\($sip)\t\($sos)"
+      (.AuthURL // "" | gsub("[\r\n\t]"; "")) as $aurl |
+      "ts\t\($up)\t0\t\($shost)\t\($sip)\t\($sos)\t\($bstate)\t\($aurl)"
     ' 2>/dev/null)
     if [ -n "$ts_out" ]; then
       printf '%s\n' "$ts_out"
     else
-      printf 'ts\t0\t0\tlocalhost\t\tlinux\n'
+      printf 'ts\t0\t0\tlocalhost\t\tlinux\tStopped\t\n'
     fi
   else
-    printf 'ts\t0\t0\tlocalhost\t\tlinux\n'
+    printf 'ts\t0\t0\tlocalhost\t\tlinux\tUnavailable\t\n'
   fi
 
-  if [ -f "$cap_file" ] && command -v vnstat >/dev/null 2>&1; then
-    cap=$(head -c 32 "$cap_file" 2>/dev/null)
-    case "$cap" in ''|*[!0-9]*) cap=0 ;; esac
-    if [ "$cap" -gt 0 ]; then
-      data_iface=$(timeout 2 ip route show default 2>/dev/null | awk '{print $5; exit}')
-      vn_cmd=(vnstat -d 1 --json)
-      [ -n "$data_iface" ] && vn_cmd+=(-i "$data_iface")
-      vn_json=$("${vn_cmd[@]}" 2>/dev/null | head -c 1048576)
-      today_rx=$(printf '%s' "$vn_json" | jq -r '(.interfaces[0].traffic.day[-1] // empty) | .rx // empty' 2>/dev/null)
-      today_tx=$(printf '%s' "$vn_json" | jq -r '(.interfaces[0].traffic.day[-1] // empty) | .tx // empty' 2>/dev/null)
-      if [[ "$today_rx" =~ ^[0-9]+$ && "$today_tx" =~ ^[0-9]+$ ]]; then
-        state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy"
-        day_total=$((today_rx + today_tx))
-        if [ "$day_total" -ge "$cap" ] && [ ! -f "$state_dir/link-cap-notified" ]; then
-          mkdir -p "$state_dir"
-          touch "$state_dir/link-cap-notified"
-          omarchy notification send -u critical -g 󰌗 "Data cap reached" "$(human "$day_total") used today"
-        elif [ "$day_total" -lt "$cap" ] && [ -f "$state_dir/link-cap-notified" ]; then
-          rm -f "$state_dir/link-cap-notified"
-        fi
+  if [ "$cap_bytes" -gt 0 ] && command -v vnstat >/dev/null 2>&1; then
+    data_iface=$(timeout 2 ip route show default 2>/dev/null | awk '{print $5; exit}')
+    vn_cmd=(vnstat -d 1 --json)
+    [ -n "$data_iface" ] && vn_cmd+=(-i "$data_iface")
+    vn_json=$("${vn_cmd[@]}" 2>/dev/null | head -c 1048576)
+    today_rx=$(printf '%s' "$vn_json" | jq -r '(.interfaces[0].traffic.day[-1] // empty) | .rx // empty' 2>/dev/null)
+    today_tx=$(printf '%s' "$vn_json" | jq -r '(.interfaces[0].traffic.day[-1] // empty) | .tx // empty' 2>/dev/null)
+    if [[ "$today_rx" =~ ^[0-9]+$ && "$today_tx" =~ ^[0-9]+$ ]]; then
+      state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy"
+      day_total=$((today_rx + today_tx))
+      if [ "$day_total" -ge "$cap_bytes" ] && [ ! -f "$state_dir/link-cap-notified" ]; then
+        mkdir -p "$state_dir"
+        touch "$state_dir/link-cap-notified"
+        omarchy notification send -u critical -g 󰌗 "Data cap reached" "$(human "$day_total") used today"
+      elif [ "$day_total" -lt "$cap_bytes" ] && [ -f "$state_dir/link-cap-notified" ]; then
+        rm -f "$state_dir/link-cap-notified"
       fi
     fi
   fi
   exit 0
 fi
 
-# Full mode: run independent probes concurrently so ping/nmcli/tailscale/vnstat
-# overlap instead of adding up serially.
+# Full mode: run independent probes concurrently so ping/nmcli/tailscale/ufw overlap.
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 (
-  if command -v tailscale >/dev/null 2>&1 && timeout 3 tailscale status >/dev/null 2>&1; then
-    json=$(timeout 3 tailscale status --json 2>/dev/null | head -c 131072)
+  if command -v tailscale >/dev/null 2>&1; then
+    json=$(timeout 3 tailscale status --json 2>/dev/null | head -c 262144)
     ts_out=$(printf '%s' "$json" | jq -r '
       (.Self // {}) as $self |
-      (if ($self.Online // false) then "1" else "0" end) as $up |
+      (.BackendState // "Unknown" | gsub("[\r\n\t]"; "")) as $bstate |
+      (if ($bstate == "Running" and ($self.Online // false)) then "1" else "0" end) as $up |
       ($self.HostName // "localhost" | gsub("[\r\n\t]"; "")) as $shost |
       ($self.TailscaleIPs[0] // "" | gsub("[\r\n\t]"; "")) as $sip |
       ($self.OS // "linux" | gsub("[\r\n\t]"; "")) as $sos |
-      ([.Peer // {} | to_entries[] | select(.value.Online == true)] | length) as $online_count |
-      "ts\t\($up)\t\($online_count)\t\($shost)\t\($sip)\t\($sos)",
+      (.AuthURL // "" | gsub("[\r\n\t]"; "")) as $aurl |
+      ([.Peer // {} | to_entries[] | .value | select(((.DNSName // "") | test("\\.mullvad\\.ts\\.net\\.?$"; "i") | not) and .Online == true)] | length) as $online_count |
+      "ts\t\($up)\t\($online_count)\t\($shost)\t\($sip)\t\($sos)\t\($bstate)\t\($aurl)",
 
       (.ExitNodeStatus // null) as $ens |
       (if $ens != null and (($ens.ID // "") != "" or ($ens.TailscaleIPs // []) != []) then
@@ -124,22 +133,86 @@ trap 'rm -rf "$tmp"' EXIT
       ($ens.ID // "" | gsub("[\r\n\t]"; "")) as $eid |
       "exitnode\t\($ehost)\t\($eip)\t\($eid)",
 
-      ([.Peer // {} | to_entries[] | .value] | sort_by((((.ExitNode // false) or ($ens != null and $ens.ID != null and $ens.ID != "" and .ID == $ens.ID)) | not), (.Online // false | not)) | .[0:50] | .[] |
+      ([.Peer // {} | to_entries[] | .value | select(((.DNSName // "") | test("\\.mullvad\\.ts\\.net\\.?$"; "i") | not) and ((.HostName // "") | test("\\.mullvad\\.ts\\.net\\.?$"; "i") | not))]
+       | sort_by((((.ExitNode // false) or ($ens != null and $ens.ID != null and $ens.ID != "" and .ID == $ens.ID)) | not), (.Online // false | not))
+       | .[0:100] | .[] |
         "peer\t\(.HostName // "" | gsub("[\r\n\t]"; ""))\t\(.TailscaleIPs[0] // "" | gsub("[\r\n\t]"; ""))\t\(.OS // "linux" | gsub("[\r\n\t]"; ""))\t\(if .Online then "1" else "0" end)\t\((.DNSName // "") | sub("\\.$"; "") | gsub("[\r\n\t]"; ""))\t\(if (.ExitNode == true or ($ens != null and $ens.ID != null and $ens.ID != "" and .ID == $ens.ID)) then "1" else "0" end)\t\(if .ExitNodeOption then "1" else "0" end)")
     ' 2>/dev/null)
     if [ -n "$ts_out" ]; then
       printf '%s\n' "$ts_out" >"$tmp/ts"
     else
-      printf 'ts\t0\t0\tlocalhost\t\tlinux\nexitnode\t\t\t\n' >"$tmp/ts"
+      printf 'ts\t0\t0\tlocalhost\t\tlinux\tStopped\t\nexitnode\t\t\t\n' >"$tmp/ts"
     fi
+
+    # Accounts (profiles)
+    accts_json=$(timeout 2 tailscale switch --list --json 2>/dev/null | head -c 32768)
+    if [ -n "$accts_json" ]; then
+      printf '%s' "$accts_json" | jq -r '
+        if type == "array" then .[] else empty end |
+        (.id // .ID // "" | tostring | gsub("[\r\n\t]"; "")) as $id |
+        (.nickname // .Nickname // .name // .Name // "" | tostring) as $nick |
+        (.tailnet // .Tailnet // "" | tostring) as $tnet |
+        (.account // .Account // .loginName // .LoginName // .user // .User // "" | tostring) as $acct |
+        (if ($nick != "" and $nick != $acct) then $nick elif $tnet != "" then $tnet elif $acct != "" then $acct else $id end | gsub("[\r\n\t]"; "")) as $label |
+        (if (.selected == true or .Selected == true) then "1" else "0" end) as $sel |
+        select($id != "") |
+        "tsacct\t\($id)\t\($label)\t\($sel)"
+      ' 2>/dev/null >"$tmp/tsacct"
+    fi
+
+    # Mullvad exit nodes (if configured on tailnet)
+    timeout 2 tailscale exit-node list 2>/dev/null | awk '
+      /^[[:space:]]*[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+[[:space:]]/ || /^[[:space:]]*[0-9a-fA-F:]+[[:space:]]/ {
+        ip = $1
+        host = $2
+        if (tolower(host) ~ /\.mullvad\.ts\.net$/) {
+          country = ($3 != "" && $3 != "-") ? $3 : ""
+          city = ($4 != "" && $4 != "-") ? $4 : ""
+          status = $NF
+          active = (status != "" && status != "-" && index(tolower(status), "selected") > 0) ? 1 : 0
+          printf "mullvad\t%s\t%s\t%s\t%s\n", host, country, city, active
+        }
+      }
+    ' | head -n 120 >"$tmp/mullvad"
   else
-    printf 'ts\t0\t0\tlocalhost\t\tlinux\nexitnode\t\t\t\n' >"$tmp/ts"
+    printf 'ts\t0\t0\tlocalhost\t\tlinux\tUnavailable\t\nexitnode\t\t\t\n' >"$tmp/ts"
   fi
 ) &
 
 (
   if command -v omarchy-network-status >/dev/null 2>&1; then
-    timeout 3 omarchy-network-status --verbose 2>/dev/null | head -c 4096 >"$tmp/net_verbose"
+    if [ "${OMARCHY_LINK_NO_PING:-0}" = "1" ]; then
+      # Skip ping probes when disabled in settings; read local route/link stats directly.
+      route_json=$(timeout 2 ip -j route get 1.1.1.1 2>/dev/null)
+      iface=$(printf '%s' "$route_json" | jq -r '.[0].dev // ""' 2>/dev/null)
+      gw=$(printf '%s' "$route_json" | jq -r '.[0].gateway // ""' 2>/dev/null)
+      src=$(printf '%s' "$route_json" | jq -r '.[0].prefsrc // ""' 2>/dev/null)
+      if [ -n "$iface" ]; then
+        {
+          printf 'iface\t%s\n' "$iface"
+          printf 'ip\t%s\n' "$src"
+          printf 'gateway\t%s\n' "$gw"
+          [ -r "/sys/class/net/$iface/statistics/rx_bytes" ] && printf 'rx_bytes\t%s\n' "$(cat "/sys/class/net/$iface/statistics/rx_bytes")"
+          [ -r "/sys/class/net/$iface/statistics/tx_bytes" ] && printf 'tx_bytes\t%s\n' "$(cat "/sys/class/net/$iface/statistics/tx_bytes")"
+          if [ -d "/sys/class/net/$iface/wireless" ]; then
+            printf 'type\twifi\n'
+            if command -v iw >/dev/null 2>&1; then
+              link=$(timeout 2 iw dev "$iface" link 2>/dev/null)
+              [ -n "$link" ] && {
+                printf 'ssid\t%s\n' "$(printf '%s\n' "$link" | awk '/SSID:/ { sub(/.*SSID: /, ""); print; exit }')"
+                printf 'signal_dbm\t%s\n' "$(printf '%s\n' "$link" | awk '/signal:/ { print $2; exit }')"
+                printf 'freq\t%s\n' "$(printf '%s\n' "$link" | awk '/freq:/ { print $2; exit }')"
+                printf 'bitrate\t%s %s\n' "$(printf '%s\n' "$link" | awk '/tx bitrate:/ { print $3; exit }')" "$(printf '%s\n' "$link" | awk '/tx bitrate:/ { print $4; exit }')"
+              }
+            fi
+          else
+            printf 'type\tethernet\n'
+          fi
+        } >"$tmp/net_verbose"
+      fi
+    else
+      timeout 3 omarchy-network-status --verbose 2>/dev/null | head -c 4096 >"$tmp/net_verbose"
+    fi
   fi
 ) &
 
@@ -154,19 +227,36 @@ trap 'rm -rf "$tmp"' EXIT
 ) &
 
 (
+  cur_dns=""
+  region="global"
+  servers=""
   if command -v omarchy-dns >/dev/null 2>&1; then
-    cur_dns=$(timeout 2 omarchy-dns 2>/dev/null | head -n 1 | head -c 256 | xargs)
-    printf 'netdns\t%s\n' "$(strip_delims "$cur_dns")" >"$tmp/dns"
+    cur_dns=$(timeout 2 omarchy-dns 2>/dev/null | head -n 1 | head -c 128 | xargs)
   fi
+  if command -v omarchy-region >/dev/null 2>&1; then
+    region=$(timeout 2 omarchy-region 2>/dev/null | head -n 1 | head -c 32 | xargs)
+    [ -z "$region" ] && region="global"
+  fi
+  if command -v resolvectl >/dev/null 2>&1; then
+    servers=$(timeout 2 resolvectl dns 2>/dev/null | awk '{for(i=4;i<=NF;i++) if ($i !~ /^%/) printf "%s ", $i}' | xargs | head -c 128)
+  fi
+  if [ -z "$servers" ] && [ -r /etc/resolv.conf ]; then
+    servers=$(awk '$1=="nameserver"{printf "%s ", $2}' /etc/resolv.conf 2>/dev/null | xargs | head -c 128)
+  fi
+  printf 'netdns\t%s\t%s\t%s\n' "$(strip_delims "$cur_dns")" "$(strip_delims "$region")" "$(strip_delims "$servers")" >"$tmp/dns"
 ) &
 
 (
   fw_state=$(timeout 3 systemctl is-active ufw 2>/dev/null)
   [ "$fw_state" = "active" ] && a=1 || a=0
   rules=$(grep -c "^-A ufw-user-input" /etc/ufw/user.rules 2>/dev/null || echo 0)
-  printf 'fw\t%s\t%s\n' "$a" "${rules:-0}" >"$tmp/fw"
+  def_policy=""
+  if [ -r /etc/default/ufw ]; then
+    def_policy=$(awk -F= '/^DEFAULT_INPUT_POLICY=/{gsub(/["'\''[:space:]]/,"",$2); print tolower($2); exit}' /etc/default/ufw 2>/dev/null)
+  fi
+  printf 'fw\t%s\t%s\t%s\n' "$a" "${rules:-0}" "$(strip_delims "$def_policy")" >"$tmp/fw"
 
-  if [ -f /etc/ufw/user.rules ]; then
+  if [ -r /etc/ufw/user.rules ]; then
     awk '/^### tuple ###/ {
       action = $4;
       proto = $5;
@@ -222,6 +312,8 @@ trap 'rm -rf "$tmp"' EXIT
 wait
 
 [ -f "$tmp/ts" ] && cat "$tmp/ts"
+[ -f "$tmp/tsacct" ] && cat "$tmp/tsacct"
+[ -f "$tmp/mullvad" ] && cat "$tmp/mullvad"
 
 net_verbose=""
 [ -f "$tmp/net_verbose" ] && net_verbose=$(cat "$tmp/net_verbose")
@@ -381,17 +473,17 @@ printf 'data\t%s\t%s\t%s\t%s\t%s\n' \
   "$([ -n "$today_rx" ] && human "$today_rx" || echo '')" \
   "$([ -n "$today_tx" ] && human "$today_tx" || echo '')" \
   "$(strip_delims "$data_iface")"
+printf 'dataraw\t%s\t%s\t%s\n' "$session_rx" "$session_tx" "$(strip_delims "$data_iface")"
+printf 'datacap\t%s\n' "$cap_bytes"
 
-if [[ "$today_rx" =~ ^[0-9]+$ && "$today_tx" =~ ^[0-9]+$ ]] && [ -f "$cap_file" ]; then
+if [[ "$today_rx" =~ ^[0-9]+$ && "$today_tx" =~ ^[0-9]+$ ]] && [ "$cap_bytes" -gt 0 ]; then
   state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy"
-  cap=$(head -c 32 "$cap_file" 2>/dev/null)
-  case "$cap" in ''|*[!0-9]*) cap=0 ;; esac
   day_total=$((today_rx + today_tx))
-  if [ "$cap" -gt 0 ] && [ "$day_total" -ge "$cap" ] && [ ! -f "$state_dir/link-cap-notified" ]; then
+  if [ "$day_total" -ge "$cap_bytes" ] && [ ! -f "$state_dir/link-cap-notified" ]; then
     mkdir -p "$state_dir"
     touch "$state_dir/link-cap-notified"
     omarchy notification send -u critical -g 󰌗 "Data cap reached" "$(human "$day_total") used today"
-  elif [ "$day_total" -lt "$cap" ] && [ -f "$state_dir/link-cap-notified" ]; then
+  elif [ "$day_total" -lt "$cap_bytes" ] && [ -f "$state_dir/link-cap-notified" ]; then
     rm -f "$state_dir/link-cap-notified"
   fi
 fi

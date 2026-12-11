@@ -18,9 +18,9 @@ chmod 755 "${XDG_DATA_HOME:-$HOME/.local/share}/folio" \
 cp "$SRC_DIR/manifest.json" "$DEST_DIR/manifest.json"
 cp "$SRC_DIR/peers" "$DEST_DIR/peers"
 cp "$SRC_DIR/send" "$DEST_DIR/send"
-cp "$SRC_DIR/i18n/en.json" "$DEST_DIR/i18n/en.json"
+cp "$SRC_DIR"/i18n/*.json "$DEST_DIR/i18n/"
 
-chmod 644 "$DEST_DIR/manifest.json" "$DEST_DIR/i18n/en.json"
+chmod 644 "$DEST_DIR/manifest.json" "$DEST_DIR"/i18n/*.json
 chmod 755 "$DEST_DIR/peers" "$DEST_DIR/send"
 
 echo "Taildrop Folio plugin installed to $DEST_DIR"

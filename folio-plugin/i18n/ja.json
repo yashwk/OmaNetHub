@@ -1,0 +1,7 @@
+{
+  "Send via Taildrop": "Taildrop で送信",
+  "Sending to %1…": "%1 に送信中…",
+  "Sent to %1.": "%1 に送信しました。",
+  "Couldn't send to %1: %2": "%1 に送信できませんでした: %2",
+  "No target or files selected.": "送信先またはファイルが選択されていません。"
+}
